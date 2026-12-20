@@ -1,0 +1,20 @@
+# The rule selection is explicit because Ruff's default grows with every
+# release; a bare `ruff check` would otherwise test against a moving target.
+# The aim is real errors, not formatting, so there is no `ruff format` check.
+
+target-version = "py310"
+line-length = 100
+
+[lint]
+select = [
+    "E4",  # pycodestyle: imports
+    "E7",  # pycodestyle: statements
+    "E9",  # pycodestyle: runtime and syntax errors
+    "F",   # pyflakes
+    "W",   # pycodestyle: warnings
+    "I",   # isort
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "EXE", # shebang and file mode must agree
+    "RUF",
+]

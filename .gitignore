@@ -1,0 +1,44 @@
+# Marketing and working notes: written for a release, not part of the project.
+*_POST.md
+*-post.md
+POST*.md
+TODO.md
+NOTES.md
+SCRATCH*.md
+PROMPT.md
+
+# Private working instructions for Claude Code, not for the public repo
+CLAUDE.md
+
+# Local agent tooling (slash commands, session settings)
+.claude/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Media and transcripts from local test runs
+*.mp4
+*.mkv
+*.webm
+*.wav
+*.gist.md
+!tests/fixtures/*
+
+# Leftovers from patching and editing
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+
+# IDE / tooling
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+._*

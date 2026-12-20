@@ -1,0 +1,15 @@
+{
+  "name": "gistcut",
+  "description": "The gistcut plugin for Claude Code, served from its own repository.",
+  "owner": {
+    "name": "fidpa",
+    "url": "https://github.com/fidpa"
+  },
+  "plugins": [
+    {
+      "name": "gistcut",
+      "source": "./",
+      "description": "Summarize long local recordings, then cut the highlights you pick into one MP4 with crossfades and chapters."
+    }
+  ]
+}

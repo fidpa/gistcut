@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    # Ubuntu covers the oldest supported Python and a current one; macOS covers
+    # the platform most users run Claude Code on. test_cut.py needs ffmpeg and
+    # runs a real cut on a generated video.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: macos-latest
+            python: "3.13"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install ffmpeg
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install ffmpeg
+          else
+            sudo apt-get update -q
+            sudo apt-get install -y -q ffmpeg
+          fi
+          ffmpeg -hide_banner -version | head -1
+      - name: Install pytest
+        run: python -m pip install --quiet pytest
+      - name: Run the tests
+        run: python -m pytest tests -q
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Ruff
+        run: |
+          python -m pip install --quiet ruff
+          ruff --version
+          ruff check .
+      - name: The script is executable
+        run: test -x skills/gistcut/scripts/gistcut.py
+      - name: One version everywhere
+        # plugin.json, __version__ in the script and the newest CHANGELOG
+        # heading must agree; users only receive an update when plugin.json
+        # changes.
+        run: |
+          python - <<'PY'
+          import json, re, sys
+          plugin = json.load(open(".claude-plugin/plugin.json"))["version"]
+          script = re.search(r'^__version__ = "([^"]+)"', open("skills/gistcut/scripts/gistcut.py").read(), re.M).group(1)
+          changelog = re.search(r"^## \[(\d+\.\d+\.\d+)\]", open("CHANGELOG.md").read(), re.M).group(1)
+          print(f"plugin.json {plugin}, gistcut.py {script}, CHANGELOG {changelog}")
+          sys.exit(0 if plugin == script == changelog else 1)
+          PY
+
+  plugin:
+    name: Plugin manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Claude Code
+        run: |
+          npm install --global --silent @anthropic-ai/claude-code
+          claude --version
+      - name: Validate plugin and marketplace
+        run: claude plugin validate . --strict
+
+  gitleaks:
+    name: Secrets Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

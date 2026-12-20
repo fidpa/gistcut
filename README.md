@@ -1,0 +1,237 @@
+# gistcut
+
+[![CI](https://github.com/fidpa/gistcut/actions/workflows/ci.yml/badge.svg)](https://github.com/fidpa/gistcut/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)](https://www.python.org/)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
+[![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-orange)](https://code.claude.com/docs/en/plugins/install)
+
+Get the gist of a long recording, then watch only the parts you pick.
+
+A one-hour talk, a meeting recording or a lecture is hard to skim. gistcut is a
+plugin for Claude Code: Claude reads the whole transcript, writes a summary
+with timestamps you can check, suggests the passages worth watching, and cuts
+the ones you tick into one MP4. Clips start and end at sentence boundaries,
+are joined with a short crossfade, and each becomes a chapter that names its
+time in the original.
+
+```
+in cut from 00:00 | original from 07:13 | The floor plan with the wrong square metres
+in cut from 03:29 | original from 26:43 | How JBIG2 swaps characters
+in cut from 07:42 | original from 34:56 | The call with Xerox, and RTFM
+in cut from 12:00 | original from 44:13 | The bug in the factory setting too
+in cut from 14:18 | original from 47:21 | Xerox reproduces an eight-year-old bug
+in cut from 16:29 | original from 52:56 | Back to the birth certificate
+```
+
+That is the cut of a 64-minute conference talk (see [Example](#example)): six
+passages, 18 minutes, one chapter each.
+
+## Install
+
+In Claude Code:
+
+```
+/plugin marketplace add fidpa/gistcut
+/plugin install gistcut@gistcut
+```
+
+From a shell, the same is `claude plugin marketplace add fidpa/gistcut` and
+`claude plugin install gistcut@gistcut`. To update, refresh the catalog with
+`/plugin marketplace update gistcut`, then run
+`claude plugin update gistcut@gistcut` and restart Claude Code.
+
+Requirements:
+
+- Python 3.10 or newer; the script uses the standard library only
+- `ffmpeg` and `ffprobe` on your `PATH` (`brew install ffmpeg`,
+  `apt install ffmpeg`)
+- For recordings without subtitles only: `whisper-cli` from
+  [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (`brew install
+  whisper-cpp`; on Linux, build it from source) and a ggml model such as
+  `ggml-large-v3-turbo.bin` from the
+  [whisper.cpp models](https://huggingface.co/ggerganov/whisper.cpp/tree/main).
+  Point `GISTCUT_WHISPER_MODEL` at the file, or pass `--model`.
+
+## Use
+
+```
+/gistcut ~/Videos/talk.mp4
+/gistcut ~/Videos/talk.mp4 only the part about the budget
+```
+
+If another plugin already uses the name, the skill is `/gistcut:gistcut`.
+
+1. The script lists the audio tracks of the recording and the subtitle files
+   next to it (`talk.vtt`, `talk.en.srt`). If there are several of either,
+   Claude asks which one to use. Without subtitles it asks for the spoken
+   language and transcribes with whisper.cpp.
+2. The script condenses the subtitles to one line per minute, and Claude reads
+   all of it, not just the beginning and the end.
+3. The summary goes to `talk.gist.md` next to the video, with a timestamp for
+   every topic. A short version appears in the chat.
+4. Claude suggests highlights with their length, and you tick the ones you
+   want.
+5. The script cuts them into `talk-gistcut.mp4`, and the summary gets a column
+   with the time of each passage in the cut.
+
+Claude writes the summary and the chapter titles in the language you write in,
+whatever the language of the recording. An audio file gets a summary and no
+cut.
+
+## Example
+
+David Kriesel's talk "Traue keinem Scan, den du nicht selbst gefälscht hast"
+(31C3, 2014, in German, 64 minutes) is about Xerox scanners that changed digits
+while scanning. The recording and German and English subtitles are on
+[media.ccc.de](https://media.ccc.de/v/31c3_-_6558_-_de_-_saal_g_-_201412282300_-_traue_keinem_scan_den_du_nicht_selbst_gefalscht_hast_-_david_kriesel).
+The metadata of the video file give the license as
+[CC BY 3.0 DE](https://creativecommons.org/licenses/by/3.0/de/), which allows
+cutting it as long as you credit the author and say that you edited it.
+
+With the SD file (`h264-sd`, 576p, 241 MB) and the German subtitles in one
+folder:
+
+```
+/gistcut ~/Videos/kriesel/31c3-6558-de-en-Traue_keinem_Scan_den_du_nicht_selbst_gefaelscht_hast_sd.mp4
+```
+
+The file has two audio tracks, the talk and an English interpretation, so
+Claude asks which one to use; the talk is track 0. Measured on an Apple M4
+Pro with the subtitles from media.ccc.de:
+
+| Step | Result | Time |
+|---|---|---|
+| `transcript` | 62 lines, 10,348 words | under 1 s |
+| summary and highlights | `.gist.md` with 10 topics, 6 highlights | depends on the model |
+| `cut` | the six passages above, 18:24 | 11 s |
+
+Without the subtitles, `transcribe --language de` with `ggml-large-v3-turbo`
+took 3 minutes 30 seconds for the whole talk and found 10,171 words. Cut along
+those word times, the six passages started at most 4 seconds away from the
+run with subtitles.
+
+## The script on its own
+
+The skill calls one script, `skills/gistcut/scripts/gistcut.py`. It runs
+without Claude as well; then you pick the clips yourself.
+
+```
+usage: gistcut.py inspect [-h] media
+
+positional arguments:
+  media       video or audio file
+
+options:
+  -h, --help  show this help message and exit
+```
+
+```
+usage: gistcut.py transcript [-h] [--block SECONDS] [--save] subs
+
+positional arguments:
+  subs             subtitles, .vtt or .srt
+
+options:
+  -h, --help       show this help message and exit
+  --block SECONDS  seconds per line (default 60)
+  --save           write to the cache folder and print the path
+```
+
+```
+usage: gistcut.py transcribe [-h] --language LANG [--model FILE]
+                             [--audio-track N] [--out FILE] [--force]
+                             media
+
+positional arguments:
+  media            video or audio file
+
+options:
+  -h, --help       show this help message and exit
+  --language LANG  spoken language, such as en or de
+  --model FILE     ggml model file (default: $GISTCUT_WHISPER_MODEL)
+  --audio-track N  audio stream, from 0 (default 0)
+  --out FILE       output .vtt (default: next to the media file)
+  --force          replace an existing output file
+```
+
+```
+usage: gistcut.py cut [-h] --subs FILE --clip FROM TO TITLE --out FILE
+                      [--audio-track N] [--from-label WORD] [--dry-run]
+                      [--force]
+                      video
+
+positional arguments:
+  video                 video file
+
+options:
+  -h, --help            show this help message and exit
+  --subs FILE           subtitles of the video, .vtt or .srt
+  --clip FROM TO TITLE  times as seconds or h:mm:ss, and a title; repeatable
+  --out FILE            output .mp4
+  --audio-track N       audio stream, from 0 (default 0)
+  --from-label WORD     word before the original time in chapter titles
+                        (default "from")
+  --dry-run             snap and list the chapters only
+  --force               replace an existing output file
+```
+
+Exit codes: 0 success, 1 the run failed (nothing is written), 2 invalid input
+or a missing program, 130 interrupted. The model file for `--model` ends in
+`.bin`; a clip shorter than 2 seconds after snapping is invalid input.
+
+## How a cut is made
+
+- **Snapping.** A clip starts at the last sentence start at or before `FROM`
+  and ends at the first sentence end at or after `TO`, each moved outward by
+  1 second. Sentence boundaries come from the subtitles: a word ending in `.`,
+  `?` or `!`, except abbreviations such as "e.g." or "z.B." and German ordinals
+  ("am 1. August"). If there is no boundary within 60 seconds, the time stays
+  as given and the script warns.
+- **Merging.** Clips that overlap after snapping become one clip with both
+  titles.
+- **One ffmpeg run.** The script seeks into the video once per clip, brings
+  each clip to a constant frame rate and an even frame size, joins the clips
+  with a 0.5 second crossfade (`xfade` and `acrossfade`), and encodes H.264
+  (CRF 22, yuv420p) with AAC at 128 kbit/s, 48 kHz, at the source resolution.
+  Only the chosen clips are encoded, which is why the cut above took seconds.
+- **Chapters.** One per clip, titled "Title (from 07:13)" with the time in the
+  original, as h:mm:ss from one hour on.
+- **Checked before it is placed.** ffprobe has to find one video and one audio
+  stream of the expected length and one chapter per clip. Otherwise the run
+  ends with exit code 1 and the output file is not written. What the script
+  writes where is listed in [SECURITY.md](SECURITY.md).
+
+## What gistcut is not
+
+- **Not a downloader.** It works on files you already have. Where a recording
+  comes from, and whether you may cut and share it, is up to you.
+- **Not tested on Windows.** CI runs on Ubuntu and macOS.
+- **Not a video editor.** It cuts, crossfades, adds chapters and re-encodes
+  with the settings above, keeping one audio track. There are no titles or
+  overlays in the picture.
+
+Known limits:
+
+- Subtitles written by hand and SRT files carry one time per cue, not per word.
+  A sentence that starts in the middle of a cue then starts at the cue, and a
+  sentence that ends in the middle of a cue ends with the cue. A clip can
+  therefore begin with the last words of the sentence before and end with the
+  first words of the sentence after; it does not stop inside a sentence.
+- Subtitles without punctuation give no sentence boundaries; clips then start
+  and end where you asked, and the script warns.
+- A number of one or two digits followed by a period is read as an ordinal
+  when a lower-case word or a month follows ("am 19. wieder"), otherwise as the
+  end of a sentence.
+- Every clip holds its own decoder in memory during the cut. From a 4K source,
+  8 clips took 11 GB; prefer fewer, longer passages there.
+- QuickTime and IINA show the chapters. The Files app and Quick Look on iPhone
+  and iPad are untested, which is why the summary lists the time of each
+  passage in the cut.
+
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE). The example talk is David Kriesel's, under
+CC BY 3.0 DE; this repository contains no part of it.
