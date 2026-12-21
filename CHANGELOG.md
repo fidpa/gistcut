@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+### Added
+- **The cut carries what is said as subtitles.** A second subtitle track holds
+  the cues of `--subs`, moved to their place in the cut and kept to their
+  clip. Word-by-word cues from whisper.cpp and rolling captions are joined
+  into lines of up to 42 characters. The track is off until the viewer
+  switches it on; because players show one subtitle track at a time, it
+  repeats the caption that names the clip. `--no-subtitles` leaves it out
+- **`--clips FILE` reads the clips from a file**, one per line as start, end
+  and title. In a Markdown file only the lines in code blocks marked
+  `gistcut` count, so the skill keeps the picked passages in the summary and
+  a cut can be changed by editing that block and running `cut` again. Titles
+  no longer pass through the shell, so they may contain quotes and `$`
+- **`--split` writes one MP4 per clip**, named after `--out` with `-01`,
+  `-02` and so on, each with its caption and subtitles and checked like a
+  cut. Every clip is encoded in its own ffmpeg run, so only one clip's
+  decoder is in memory at a time
+- **The skill says why each suggested passage is worth watching**, gives the
+  total length, and keeps to a length for the cut if the user names one
+
+### Changed
+- `--clip` is no longer required; `cut` needs at least one clip from
+  `--clip` or `--clips`
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed
@@ -79,6 +104,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generated video, Ruff, `claude plugin validate --strict`, and one version
   in `plugin.json`, the script and this file
 
+[0.3.0]: https://github.com/fidpa/gistcut/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/fidpa/gistcut/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/fidpa/gistcut/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/fidpa/gistcut/releases/tag/v0.1.0

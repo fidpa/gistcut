@@ -18,9 +18,11 @@ command, without pipes, `>` or `&&`; Claude Code asks for permission for those.
 It needs Python 3.10 or newer; `inspect`, `transcribe` and `cut` also need
 ffmpeg and ffprobe, `transcribe` needs whisper.cpp (`whisper-cli`).
 
-Quote every file path and title in double quotes. A title must not contain
-`"`, `$`, a backtick or `\`, because the shell would change them. If a file
-path contains one of these characters, ask the user to rename the file.
+Quote every file path in double quotes. If a file path contains `"`, `$`, a
+backtick or `\`, ask the user to rename the file, because the shell would
+change these characters. Clip titles do not go on the command line but into
+the summary file (step 8), so they may contain any character except a line
+break.
 
 This skill does not download anything. If the user gives a URL, say that gistcut
 works on files they already have, and stop.
@@ -137,8 +139,11 @@ For recordings under about 20 minutes show the whole summary.
 
 Add a section **Highlights** to the file: a table with one row per passage
 worth watching on its own (from and to as `[mm:ss]` or `[h:mm:ss]`, what
-happens there, length). Suggest at most 15. Then ask with `AskUserQuestion`,
-`multiSelect: true`:
+happens there, why it is worth watching in one short sentence, length).
+Suggest at most 15, and give their total length below the table. If the user
+named a length for the cut ("ten minutes", "under 20 minutes"), suggest
+passages that together stay within it, and say so above the table. Then ask
+with `AskUserQuestion`, `multiSelect: true`:
 
 - the first option is "All suggested (Recommended)",
 - 2 to 4 options per question and up to 4 questions per call; if a question
@@ -151,22 +156,40 @@ If the user picks nothing, stop here.
 
 ## 8. Cut
 
-Run one call with `run_in_background`. Give the times as the `t` values of the
-transcript lines or as `h:mm:ss`:
+Write the picked passages into `<stem>.gist.md`, below the Highlights table,
+as a code block marked `gistcut`: one passage per line, its start, its end and
+its title, separated by spaces. Give the times as the `t` values of the
+transcript lines or as `h:mm:ss`. If the file already has such a block, replace
+it; the script reads every `gistcut` block in the file.
+
+````markdown
+```gistcut
+3768 4259 Title
+5120 5410 Title
+```
+````
+
+Then run one call with `run_in_background`:
 
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" cut "<video>" --subs "<subtitles>" --out "<folder of the video>/<stem>-gistcut.mp4" --audio-track <n> --from-label "<word>" --clip 3768 4259 "Title" --clip 5120 5410 "Title"
+python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" cut "<video>" --subs "<subtitles>" --clips "<folder of the video>/<stem>.gist.md" --out "<folder of the video>/<stem>-gistcut.mp4" --audio-track <n> --from-label "<word>"
 ```
 
 `--from-label` is the word for "from" in the user's language ("ab" in German,
 "desde" in Spanish); leave it out for English. If the output file exists, the
-script stops with exit 2; ask the user before adding `--force`.
+script stops with exit 2; ask the user before adding `--force`. If the user
+later wants to change the cut, edit the block and run the same call with
+`--force`.
+
+If the user wants the passages as separate files, for instance to pass single
+passages on, add `--split`: each passage becomes `<stem>-gistcut-01.mp4`,
+`-02` and so on, without crossfades and chapters.
 
 Before the call, name the expected time. The script re-encodes only the chosen
 clips: on an Apple M4 Pro, 18 minutes of cut from a 576p talk took 11 seconds.
 Higher resolutions take longer, and every clip holds its own decoder in memory
 (8 clips from a 4K source: 11 GB measured), so for a 4K source suggest fewer,
-longer passages.
+longer passages, or `--split`, which encodes one passage at a time.
 
 The script snaps every clip outward to sentence boundaries (1 s before the
 sentence starts, 1 s after it ends), merges clips that overlap, joins them with
@@ -175,9 +198,11 @@ with the time in the original (h:mm:ss from one hour on). A caption track
 names each clip for its first 5 seconds with its start and end in the
 original and its title. The track is marked as forced, so QuickTime shows it
 without being asked. If the user wants to pass the cut on without these
-lines, add `--no-captions`. Before the file is placed, the script checks
-picture, sound, chapters and captions; if anything is off, nothing is written
-and the script exits with 1. Exit 2 means invalid input or a missing program.
+lines, add `--no-captions`. A second subtitle track, off until the viewer
+switches it on, carries what is said in the cut; `--no-subtitles` leaves it
+out. Before the file is placed, the script checks picture, sound, chapters,
+captions and subtitles; if anything is off, nothing is written and the script
+exits with 1. Exit 2 means invalid input or a missing program.
 In either case, report the last error line in one sentence.
 
 `--dry-run` snaps and lists the chapters without ffmpeg.
@@ -186,8 +211,12 @@ In either case, report the last error line in one sentence.
 
 Fill a column "in cut" in the Highlights table from the script's output
 (`in cut from 05:12 | original from 1:02:39 | Title`), and add a line below the
-table: `Cut: <file name> (<date>, <N> clips, <duration>)`. In the chat, give the
-path, duration and chapters. QuickTime and IINA show the chapters, and
+table: `Cut: <file name> (<date>, <N> clips, <duration>)`. After `--split`
+the script prints one line per file instead
+(`file talk-gistcut-01.mp4 | 02:27 | original from 07:13 | Title`); then the
+column holds the file name, and the line below the table reads
+`Cut: <N> files (<date>)`. In the chat, give the path, duration and chapters,
+or the files. QuickTime and IINA show the chapters, and
 QuickTime shows the captions; the Files app and Quick Look on iPhone and iPad
 have not been tested, which is why the "in cut" column exists.
 

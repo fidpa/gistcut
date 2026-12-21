@@ -14,7 +14,7 @@ with timestamps you can check, suggests the passages worth watching, and cuts
 the ones you tick into one MP4. Clips start and end at sentence boundaries,
 are joined with a short crossfade, and each becomes a chapter that names its
 time in the original. For the first seconds of each clip, a caption shows the
-same.
+same, and a subtitle track you can switch on carries what is said.
 
 ```
 in cut from 00:00 | original from 07:13 | The floor plan with the wrong square metres
@@ -71,10 +71,13 @@ If another plugin already uses the name, the skill is `/gistcut:gistcut`.
    all of it, not just the beginning and the end.
 3. The summary goes to `talk.gist.md` next to the video, with a timestamp for
    every topic. A short version appears in the chat.
-4. Claude suggests highlights with their length, and you tick the ones you
+4. Claude suggests highlights with their length and why each is worth
+   watching, within a total length if you name one, and you tick the ones you
    want.
-5. The script cuts them into `talk-gistcut.mp4`, and the summary gets a column
-   with the time of each passage in the cut.
+5. The picked passages go into the summary as a list the script reads. The
+   script cuts them into `talk-gistcut.mp4`, or into one file per passage if
+   you ask for that, and the summary gets a column with the time of each
+   passage in the cut. To change the cut later, edit the list and ask again.
 
 Claude writes the summary and the chapter titles in the language you write in,
 whatever the language of the recording. An audio file gets a summary and no
@@ -157,8 +160,9 @@ options:
 ```
 
 ```
-usage: gistcut.py cut [-h] --subs FILE --clip FROM TO TITLE --out FILE
-                      [--audio-track N] [--from-label WORD] [--no-captions]
+usage: gistcut.py cut [-h] --subs FILE [--clip FROM TO TITLE] [--clips FILE]
+                      --out FILE [--split] [--audio-track N]
+                      [--from-label WORD] [--no-captions] [--no-subtitles]
                       [--dry-run] [--force]
                       video
 
@@ -169,11 +173,17 @@ options:
   -h, --help            show this help message and exit
   --subs FILE           subtitles of the video, .vtt or .srt
   --clip FROM TO TITLE  times as seconds or h:mm:ss, and a title; repeatable
+  --clips FILE          clips from a file, one per line as FROM TO TITLE; in a
+                        .md file only the lines in gistcut code blocks
   --out FILE            output .mp4
+  --split               one MP4 per clip instead, named after --out with -01,
+                        -02 and so on
   --audio-track N       audio stream, from 0 (default 0)
   --from-label WORD     word before the original time in chapter titles
                         (default "from")
   --no-captions         leave out the caption track that names each clip
+  --no-subtitles        leave out the subtitle track with what is said in the
+                        cut
   --dry-run             snap and list the chapters only
   --force               replace an existing output file
 ```
@@ -181,6 +191,22 @@ options:
 Exit codes: 0 success, 1 the run failed (nothing is written), 2 invalid input
 or a missing program, 130 interrupted. The model file for `--model` ends in
 `.bin`; a clip shorter than 2 seconds after snapping is invalid input.
+
+`cut` needs at least one clip, from `--clip`, `--clips` or both. A clips file
+has one clip per line: two times and the rest of the line as the title,
+separated by spaces or tabs. Lines starting with `#` are skipped, and brackets
+around a time are fine. In a Markdown file only the lines inside a code block
+marked `gistcut` count, which is how the skill keeps the picked passages in
+the summary:
+
+````
+```gistcut
+[07:13] [09:40] The floor plan with the wrong square metres
+1603 1859 How JBIG2 swaps characters
+```
+````
+
+Edit the block and run `cut` again to change a cut.
 
 ## How a cut is made
 
@@ -207,22 +233,37 @@ or a missing program, 130 interrupted. The model file for `--model` ends in
   write the forced mark that Apple's players read, so the script sets it in
   the finished file. Markup in a title, such as `<b>`, is shown as written.
   `--no-captions` leaves the track out.
+- **Subtitles.** A second subtitle track carries what is said in the cut: the
+  cues of `--subs`, moved to their place in the cut and kept to their clip, up
+  to the crossfade into the next one. Word-by-word cues, as whisper.cpp and
+  rolling captions have them, are joined into lines of up to 42 characters,
+  two lines at most, ending with a sentence or a pause of more than 1 second.
+  The track is off until you switch it on. Players show one subtitle track at
+  a time, so this one repeats the caption above the spoken line while a
+  caption shows. `--no-subtitles` leaves it out.
+- **One file per clip.** With `--split`, every clip becomes a file of its own,
+  `talk-gistcut-01.mp4` for `--out talk-gistcut.mp4` and so on, without
+  crossfades and chapters, with the chapter title as the file's title and the
+  same caption and subtitles. Each clip is encoded in its own ffmpeg run, and
+  no file is written before all are checked.
 - **Checked before it is placed.** ffprobe has to find one video and one audio
   stream of the expected length and one chapter per clip. The chapter track
   that Apple's players read has to be there as well, and so does the caption
-  track: marked as forced, with one caption at the start of each clip.
-  Otherwise the run ends with exit code 1 and the output file is not written.
-  What the script writes where is listed in [SECURITY.md](SECURITY.md).
+  track: marked as forced, with one caption at the start of each clip. The
+  subtitle track must not be marked as forced and has to hold every cue at its
+  planned time. Otherwise the run ends with exit code 1 and the output file is
+  not written. What the script writes where is listed in
+  [SECURITY.md](SECURITY.md).
 
 ## What gistcut is not
 
 - **Not a downloader.** It works on files you already have. Where a recording
   comes from, and whether you may cut and share it, is up to you.
 - **Not tested on Windows.** CI runs on Ubuntu and macOS.
-- **Not a video editor.** It cuts, crossfades, adds chapters and captions and
-  re-encodes with the settings above, keeping one audio track. Nothing is
-  drawn into the picture; the caption that names each clip is a separate
-  track.
+- **Not a video editor.** It cuts, crossfades, adds chapters, captions and
+  subtitles and re-encodes with the settings above, keeping one audio track.
+  Nothing is drawn into the picture; captions and subtitles are separate
+  tracks.
 
 Known limits:
 
@@ -237,7 +278,8 @@ Known limits:
   when a lower-case word or a month follows ("am 19. wieder"), otherwise as the
   end of a sentence.
 - Every clip holds its own decoder in memory during the cut. From a 4K source,
-  8 clips took 11 GB; prefer fewer, longer passages there.
+  8 clips took 11 GB; prefer fewer, longer passages there, or `--split`, which
+  encodes one clip at a time.
 - QuickTime and IINA show the chapters. The Files app and Quick Look on iPhone
   and iPad are untested, which is why the summary lists the time of each
   passage in the cut.
@@ -247,6 +289,9 @@ Known limits:
   subtitles, show the captions only when you switch them on. Whether a player
   lets you switch them off depends on the player; for a cut without them, use
   `--no-captions`.
+- In AVFoundation the subtitle track is off by default; switched on, it
+  replaces the caption track, which is why it repeats the captions. Both
+  tracks have no language tag, so menus list them as an unknown language.
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 

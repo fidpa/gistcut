@@ -640,6 +640,124 @@ def test_srt_time():
     assert g._srt_time(3723.4567) == "01:02:03,457"
 
 
+# ===== Subtitles of the cut =====
+
+
+def test_subtitle_items_keep_cues_and_line_breaks():
+    assert g.subtitle_items(SRT)[0] == (1.0, 3.5, "The scanner replaced a 6\nwith an 8.")
+
+
+def test_subtitle_items_drop_markup_and_empty_cues():
+    text = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<i>Hello</i> &amp; bye\n\n00:00:03.000 --> 00:00:04.000\n<b></b>\n"
+    assert g.subtitle_items(text) == [(1.0, 2.0, "Hello & bye")]
+
+
+def test_subtitle_items_take_rolling_captions_word_by_word():
+    items = g.subtitle_items(ROLLING)
+    assert items[:2] == [(0.28, 0.44, "When"), (0.44, 0.76, "the")]
+    assert all(end - start <= 2.0 for start, end, _text in items)
+
+
+def test_subtitle_lines_join_whisper_words_into_sentences():
+    text = (FIXTURES / "whisper-cpp.vtt").read_text(encoding="utf-8")
+    lines = g.subtitle_lines(g.subtitle_items(text))
+    assert [t for _s, _e, t in lines] == [
+        "the scanner replaced a 6 with an 8.",
+        "Nobody noticed it for years.",
+        "a single page made it obvious.",
+        "E.g. a table of numbers.",
+    ]
+    assert lines[0][:2] == (0.01, 2.24)
+
+
+def test_subtitle_lines_break_at_pauses_and_width():
+    words = [(i * 0.3, i * 0.3 + 0.2, f"word{i:02d}") for i in range(20)]
+    words.append((8.0, 8.2, "late"))  # after a pause of more than 1 s
+    lines = g.subtitle_lines(words)
+    # 12 words of 6 characters fill two lines of 42 (83 characters), 8 remain
+    assert [len(t.replace("\n", " ")) for _s, _e, t in lines] == [83, 55, 4]
+    assert all(len(row) <= 42 for _s, _e, t in lines for row in t.split("\n"))
+    assert lines[-1] == (8.0, 8.2, "late")
+
+
+def test_subtitle_lines_keep_cues_with_several_words():
+    items = [(0.0, 1.0, "one"), (1.0, 2.0, "two words"), (2.0, 3.0, "three")]
+    assert g.subtitle_lines(items) == [(0.0, 1.0, "one"), (1.0, 2.0, "two words"), (2.0, 3.0, "three")]
+
+
+def test_subtitles_in_cut():
+    items = [(2.0, 4.0, "a"), (4.0, 6.0, "b"), (8.8, 10.0, "c"), (10.0, 12.0, "<d>")]
+    clips = [g.Clip(3.0, 9.0, "A"), g.Clip(11.0, 17.0, "B")]
+    # chapters (0, 5.5) and (5.5, 11.5): A shifts by -3 s, B by -5.5 s
+    assert g.subtitles_in_cut(items, clips, [6.0, 6.0]) == [
+        (0.0, 1.0, "a"),  # cut at the start of A
+        (1.0, 3.0, "b"),
+        # c starts at 8.8, after A's chapter ends (8.5 in the original), and ends
+        # before B starts at 11, so it is left out
+        (5.5, 6.5, "<\u2060d>"),  # escaped like a caption
+    ]
+
+
+def test_subtitles_in_cut_drop_control_characters():
+    items = [(0.0, 2.0, "bell\x07\nnext\x00 line")]
+    assert g.subtitles_in_cut(items, [g.Clip(0.0, 6.0, "A")], [6.0]) == [
+        (0.0, 2.0, "bell\nnext line")
+    ]
+
+
+def test_subtitles_in_cut_never_overlap():
+    items = [(0.0, 3.0, "a"), (2.0, 4.0, "b")]
+    assert g.subtitles_in_cut(items, [g.Clip(0.0, 6.0, "A")], [6.0]) == [
+        (0.0, 2.0, "a"),
+        (2.0, 4.0, "b"),
+    ]
+
+
+def test_stack_puts_the_caption_on_top():
+    captions = [(0.0, 5.0, "CAP")]
+    spoken = [(0.0, 1.0, "a"), (1.0, 3.0, "b"), (4.0, 6.0, "c")]
+    assert g.stack(captions, spoken) == [
+        (0.0, 1.0, "CAP\na"),
+        (1.0, 3.0, "CAP\nb"),
+        (3.0, 4.0, "CAP"),
+        (4.0, 5.0, "CAP\nc"),
+        (5.0, 6.0, "c"),
+    ]
+
+
+def test_stack_joins_equal_neighbours():
+    assert g.stack([(0.0, 2.0, "x")], [(1.0, 1.0000001, "")]) == [(0.0, 2.0, "x")]
+
+
+# ===== Clips from a file =====
+
+
+def test_clip_lines():
+    text = "# picked\n\n3768 4259 Title with  spaces\n[07:13]\t[09:40]\tPrice: \"$5\"\n"
+    assert g.clip_lines(text) == [
+        ["3768", "4259", "Title with  spaces"],
+        ["07:13", "09:40", 'Price: "$5"'],
+    ]
+
+
+def test_clip_lines_in_markdown_only_from_gistcut_blocks():
+    text = "| [00:04] | [00:07] | x |\n\n```gistcut\n4 7 First\n```\n\n```\n1 2 Not\n```\n"
+    assert g.clip_lines(text, markdown=True) == [["4", "7", "First"]]
+
+
+def test_clip_lines_errors():
+    with pytest.raises(g.InputError, match="no ```gistcut block"):
+        g.clip_lines("| 4 | 7 | x |\n", markdown=True)
+    with pytest.raises(g.InputError, match="FROM TO TITLE"):
+        g.clip_lines("4 7\n")
+
+
+def test_split_paths():
+    out = Path("/v/talk-gistcut.mp4")
+    assert g.split_paths(out, 2) == [Path("/v/talk-gistcut-01.mp4"), Path("/v/talk-gistcut-02.mp4")]
+    assert g.split_paths(out, 100)[0] == Path("/v/talk-gistcut-001.mp4")
+
+
 def _box(kind: bytes, payload: bytes) -> bytes:
     return (8 + len(payload)).to_bytes(4, "big") + kind + payload
 

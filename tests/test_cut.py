@@ -6,7 +6,8 @@ the loudness of the cut shows which stream was used. The subtitles have one
 sentence every 2 s. Further sources reproduce what broke the first version:
 a variable frame rate, sound shorter than the picture, odd frame sizes, an
 audio file with a cover image. The caption tests read what a player gets:
-the packets of the caption track, their text and the forced flag. The tests
+the packets of the caption track, their text and the forced flag, and the
+same for the subtitle track that carries what is said. The tests
 skip themselves when ffmpeg or ffprobe is missing, and use a temporary cache
 folder; one locks it, as the sandbox of Claude Code does on macOS.
 """
@@ -141,7 +142,7 @@ def test_force_replaces_existing_output(media, tmp_path):
 def test_verify_rejects_wrong_length(media, tmp_path):
     video, subs = media
     out = tmp_path / "cut.mp4"
-    assert _cut(video, subs, out, "--clip", "4.5", "7", "First") == 0
+    assert _cut(video, subs, out, "--clip", "4.5", "7", "First", "--no-subtitles") == 0
     g.verify(shutil.which("ffprobe"), out, 6.0, 1, [0.0])
     with pytest.raises(g.RunError):
         g.verify(shutil.which("ffprobe"), out, 6.5, 1, [0.0])
@@ -198,7 +199,7 @@ def test_cut_has_forced_captions(media, tmp_path):
         video, subs, out, "--clip", "4.5", "7", "First", "--clip", "13", "15", "<b>Bold</b>"
     )
     assert code == 0
-    [stream] = _caption_streams(out)
+    stream, _subtitles = _caption_streams(out)
     assert _codec(out, stream) == "mov_text"
     assert g.caption_flags(out) == 0xC0000000
     starts = [t for t, size in _packets(out, stream) if size > 2]
@@ -214,7 +215,8 @@ def test_cut_has_forced_captions(media, tmp_path):
 def test_no_captions(media, tmp_path):
     video, subs = media
     out = tmp_path / "cut.mp4"
-    assert _cut(video, subs, out, "--clip", "4.5", "7", "First", "--no-captions") == 0
+    code = _cut(video, subs, out, "--clip", "4.5", "7", "First", "--no-captions", "--no-subtitles")
+    assert code == 0
     assert _caption_streams(out) == []
     assert [c["tags"]["title"] for c in _probe(out)["chapters"]] == ["First (from 00:03)"]
     with pytest.raises(g.RunError):
@@ -224,11 +226,14 @@ def test_no_captions(media, tmp_path):
 def test_verify_rejects_captions_that_differ(media, tmp_path):
     video, subs = media
     out = tmp_path / "cut.mp4"
-    assert _cut(video, subs, out, "--clip", "4.5", "7", "A", "--clip", "13", "15", "B") == 0
+    clips = ("--clip", "4.5", "7", "A", "--clip", "13", "15", "B")
+    assert _cut(video, subs, out, *clips, "--no-subtitles") == 0
     ffprobe = shutil.which("ffprobe")
     g.verify(ffprobe, out, 11.5, 2, [0.0, 6.0])
     with pytest.raises(g.RunError):
         g.verify(ffprobe, out, 11.5, 2)  # a caption track nobody asked for
+    with pytest.raises(g.RunError):
+        g.verify(ffprobe, out, 11.5, 2, [0.0, 6.0], [0.0])  # a subtitle track missing
     with pytest.raises(g.RunError):
         g.verify(ffprobe, out, 11.5, 2, [0.0])  # one caption too many
     with pytest.raises(g.RunError):
@@ -241,6 +246,125 @@ def test_verify_rejects_captions_that_differ(media, tmp_path):
         f.write(bytes(4))  # the flags as ffmpeg writes them
     with pytest.raises(g.RunError):
         g.verify(ffprobe, out, 11.5, 2, [0.0, 6.0])
+
+
+def _disposition(path: Path, stream: int) -> dict:
+    done = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", str(stream),
+         "-show_entries", "stream_disposition=default,forced", "-of", "json", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(done.stdout)["streams"][0]["disposition"]
+
+
+def test_cut_has_subtitles_with_the_captions(media, tmp_path):
+    video, subs = media
+    out = tmp_path / "cut.mp4"
+    assert _cut(video, subs, out, "--clip", "4.5", "7", "A", "--clip", "13", "15", "B") == 0
+    _captions, subtitles = _caption_streams(out)
+    assert g.caption_flags(out, 0) == 0xC0000000
+    assert g.caption_flags(out, 1) == 0
+    assert _disposition(out, subtitles) == {"default": 0, "forced": 0}
+    # A: 3..9 s in the original, chapter 0..5.5; B: 11..17 s, chapter 5.5..11.5.
+    # Each cue of 2 s moves by -3 s or -5.5 s; the captions sit on top for 5 s.
+    starts = [t for t, size in _packets(out, subtitles) if size > 2]
+    assert starts == pytest.approx([0, 1, 3, 5, 5.5, 6, 6.5, 8.5, 10.5, 11], abs=0.05)
+    text = _caption_text(out, subtitles)
+    assert text.startswith("00:03\u201300:09 \u00b7 A\nSentence two.")
+    assert "Sentence five.Sentence six." in text  # no caption between the clips
+    assert text.endswith("Sentence nine.")
+    assert "Sentence one." not in text and "Sentence ten." not in text
+
+
+def test_subtitles_without_captions(media, tmp_path):
+    video, subs = media
+    out = tmp_path / "cut.mp4"
+    assert _cut(video, subs, out, "--clip", "4.5", "7", "A", "--no-captions") == 0
+    [stream] = _caption_streams(out)
+    assert g.caption_flags(out) == 0
+    starts = [t for t, size in _packets(out, stream) if size > 2]
+    assert starts == pytest.approx([0, 1, 3, 5], abs=0.05)
+    assert _caption_text(out, stream) == (
+        "Sentence two.Sentence three.Sentence four.Sentence five."
+    )
+
+
+def test_split_writes_one_file_per_clip(media, tmp_path, capsys):
+    video, subs = media
+    out = tmp_path / "cut.mp4"
+    code = _cut(
+        video, subs, out, "--clip", "4.5", "7", "A", "--clip", "13", "15", "B", "--split"
+    )
+    assert code == 0
+    assert not out.exists()
+    first, second = tmp_path / "cut-01.mp4", tmp_path / "cut-02.mp4"
+    for path, title in ((first, "A (from 00:03)"), (second, "B (from 00:11)")):
+        data = _probe(path)
+        assert float(data["format"]["duration"]) == pytest.approx(6.0, abs=0.15)
+        assert data["chapters"] == []
+        captions, _subtitles = _caption_streams(path)
+        assert [t for t, size in _packets(path, captions) if size > 2] == pytest.approx([0.0])
+        assert g.caption_flags(path) == 0xC0000000
+        assert _tags(path)["title"] == title
+    assert _caption_text(second, _caption_streams(second)[1]).endswith("Sentence nine.")
+    printed = capsys.readouterr().out
+    assert "file cut-02.mp4 | 00:06 | original from 00:11 | B" in printed
+
+
+def _tags(path: Path) -> dict:
+    done = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(done.stdout)["format"].get("tags", {})
+
+
+def test_split_stops_before_encoding_if_a_file_exists(media, tmp_path):
+    video, subs = media
+    out = tmp_path / "cut.mp4"
+    (tmp_path / "cut-02.mp4").write_bytes(b"old")
+    code = _cut(
+        video, subs, out, "--clip", "4.5", "7", "A", "--clip", "13", "15", "B", "--split"
+    )
+    assert code == 2
+    assert not (tmp_path / "cut-01.mp4").exists()
+    assert (tmp_path / "cut-02.mp4").read_bytes() == b"old"
+
+
+def test_clips_from_the_summary(media, tmp_path):
+    video, subs = media
+    summary = tmp_path / "test.gist.md"
+    summary.write_text(
+        "# Summary\n\n| From | To |\n|---|---|\n| [00:04] | [00:07] |\n\n"
+        "```gistcut\n# picked\n[00:04] [00:07] Price: \"$5\" `now`\n13 15 Second\n```\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "cut.mp4"
+    code = g.main(["cut", str(video), "--subs", str(subs), "--clips", str(summary), "--out", str(out)])
+    assert code == 0
+    titles = [c["tags"]["title"] for c in _probe(out)["chapters"]]
+    assert titles == ['Price: "$5" `now` (from 00:03)', "Second (from 00:11)"]
+
+
+def test_clips_and_clip_together(media, tmp_path, capsys):
+    video, subs = media
+    listing = tmp_path / "clips.txt"
+    listing.write_text("4.5\t7\tFirst\n", encoding="utf-8")
+    out = tmp_path / "cut.mp4"
+    code = _cut(video, subs, out, "--clips", str(listing), "--clip", "13", "15", "Second", "--dry-run")
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "original from 00:03 | First" in printed
+    assert "original from 00:11 | Second" in printed
+
+
+def test_cut_needs_clips(media, tmp_path):
+    video, subs = media
+    assert g.main(["cut", str(video), "--subs", str(subs), "--out", str(tmp_path / "c.mp4")]) == 2
 
 
 def test_audio_track_out_of_range(media, tmp_path):
