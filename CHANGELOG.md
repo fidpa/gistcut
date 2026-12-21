@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-21
+
+### Added
+- **`short` works on audio files.** `--image` takes a still picture instead
+  of the recording's, and `--region` then crops that picture. Meant for the
+  page where the whole recording is published, as it looks on a phone, so
+  viewers see where the link in the post leads them
+- **`--footer` puts one line below the subtitles** for the whole short, in
+  the accent colour, such as where the full recording is
+- **`--top` and `--background`** set where the picture starts on the
+  portrait frame and the colour around it
+- **The skill makes shorts of audio files.** It asks for the page of the
+  recording or takes a screenshot of it with a browser tool, picks the part
+  with the name, speaker and player, and warns when the licence of the
+  recording forbids changes
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
@@ -130,6 +146,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generated video, Ruff, `claude plugin validate --strict`, and one version
   in `plugin.json`, the script and this file
 
+[0.5.0]: https://github.com/fidpa/gistcut/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/fidpa/gistcut/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/fidpa/gistcut/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/fidpa/gistcut/compare/v0.2.0...v0.2.1

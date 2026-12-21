@@ -84,6 +84,94 @@ def call(tmp_path_factory) -> tuple[Path, Path]:
     return video, _vtt(folder)
 
 
+@pytest.fixture(scope="module")
+def talk(tmp_path_factory) -> tuple[Path, Path, Path]:
+    """An audio file with a cover image, as sermons come, and a still picture of 540x960."""
+    if not HAS_FFMPEG:
+        pytest.skip("needs ffmpeg and ffprobe")
+    folder = tmp_path_factory.mktemp("talk")
+    audio = folder / "talk.m4a"
+    page = folder / "page.png"
+    subprocess.run(
+        [
+            FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=330:duration=12",
+            "-c:a", "aac", str(audio),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=white:s=540x960,drawbox=x=0:y=600:w=540:h=360:color=black:t=fill",
+            "-frames:v", "1", str(page),
+        ],
+        check=True,
+    )
+    return audio, _vtt(folder), page
+
+
+PAGE = ["--region", "0", "0", "540", "600", "--top", "0", "--background", "27272a"]
+
+
+@needs_libass
+def test_short_from_audio_over_a_still_picture(talk, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("GISTCUT_FFMPEG", FFMPEG)
+    audio, subs, page = talk
+    out = tmp_path / "short.mp4"
+    code = g.main([
+        "short", str(audio), "--subs", str(subs), "--out", str(out), "--image", str(page),
+        "--clip", "6.5", "9", "Second", "--clip", "0.5", "3.5", "First",
+        *PAGE, "--footer", "The whole talk", "--accent", "CF733C",
+    ])
+    assert code == 0
+    streams = _probe(out)
+    assert len(streams) == 2
+    picture = next(s for s in streams if s["codec_type"] == "video")
+    sound = next(s for s in streams if s["codec_type"] == "audio")
+    assert (picture["width"], picture["height"], picture["codec_name"]) == (1080, 1920, "h264")
+    assert abs(float(picture["duration"]) - 5.5) < 0.2
+    assert abs(float(sound["duration"]) - 5.5) < 0.2
+    lines = capsys.readouterr().out.splitlines()
+    assert "in short from 0.0 s | original 6.50-9.00 | Second" in lines
+
+
+@needs_libass
+def test_preview_over_a_still_picture_draws_the_footer(talk, capsys, monkeypatch):
+    monkeypatch.setenv("GISTCUT_FFMPEG", FFMPEG)
+    audio, subs, page = talk
+    code = g.main([
+        "short", str(audio), "--subs", str(subs), "--out", str(audio.parent / "never.mp4"),
+        "--image", str(page), "--clip", "0.5", "3.5", "First", *PAGE,
+        "--footer", "FOOTER FOOTER FOOTER", "--preview",
+    ])
+    assert code == 0
+    gray = _gray(Path(capsys.readouterr().out.strip()), 1080, 1920)
+
+    def bright(y0: int, y1: int) -> int:
+        return sum(1 for y in range(y0, y1) for x in range(0, 1080, 2) if gray[y * 1080 + x] > 100)
+
+    layout = g.short_layout([g.Region(0, 0, 540, 600)], header=False, top=0)
+    assert layout.placed[0].h == 1200 and layout.caption_y == 1300 and layout.footer_y == 1500
+    assert bright(0, 1190) > 400 * 540  # the white page from the top
+    assert bright(1210, 1250) == 0  # the black part of the page is cropped away, 27272A around
+    assert bright(1270, 1330) > 300  # "Hello there,"
+    assert bright(1480, 1520) > 200  # the footer, in the default accent CCCCCC
+    assert gray[1900 * 1080 + 540] in range(35, 45)  # 27272A as gray
+
+
+@needs_libass
+def test_short_of_an_audio_file_needs_an_image(talk, tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("GISTCUT_FFMPEG", FFMPEG)
+    audio, subs, _page = talk
+    code = g.main([
+        "short", str(audio), "--subs", str(subs), "--out", str(tmp_path / "s.mp4"),
+        "--clip", "0.5", "3.5", "First",
+    ])
+    assert code == 2
+    assert "--image" in caplog.text
+
+
 def _probe(path: Path) -> list[dict]:
     done = subprocess.run(
         [
@@ -234,6 +322,9 @@ def test_short_dry_run_lists_the_clips_from_the_summary(tmp_path, capsys):
         (["--clip", "1", "3", "A", "--accent", "orange"], "--accent"),
         (["--clip", "1", "3", "A", "--title", "x" * 61], "--title"),
         (["--clip", "1", "3", "A", "--label", "a", "--label", "b"], "one label per --region"),
+        (["--clip", "1", "3", "A", "--background", "grey"], "--background"),
+        (["--clip", "1", "3", "A", "--footer", "x" * 61], "--footer"),
+        (["--clip", "1", "3", "A", "--image", "missing.png"], "missing.png"),
     ],
 )
 def test_short_input_errors(tmp_path, caplog, extra, message):

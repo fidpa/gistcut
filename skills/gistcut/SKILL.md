@@ -55,7 +55,7 @@ name starts with the recording's name (`talk.vtt`, `talk.en.srt`).
   whose language matches the subtitles. Use its index as `--audio-track` for
   both `transcribe` and `cut`.
 - **No picture** (`picture: none`): an audio file. Summarize it; there is no
-  cut.
+  cut. A short works over a still picture (step 10).
 - **Only a subtitle file named by the user**: summarize; cutting needs the
   video next to it.
 - **No subtitles**: transcribe (step 2).
@@ -277,11 +277,30 @@ If the picture changes between passages (camera, then shared screen), look
 at a frame of every passage, and keep to passages that share one layout; say
 so when you leave a good line out for that reason.
 
+**An audio file** has no picture to look at; `short` then needs `--image`
+with a still picture, and the regions are pixels of that picture. A short
+should lead to the whole recording, so the best picture is the page where it
+is published, as it looks on a phone: the viewer finds that page after
+tapping the link in the post. Ask the user for the page, or for a picture
+they have. If a browser tool is available, take the screenshot yourself at a
+phone viewport of 540x960 with device scale 2, which gives 1080x1920: close
+banners and pop-ups first, and do not save it inside a repository. Read it
+and pick the part that shows the name of the recording, the speaker and the
+player, usually from the top down to where the page turns into text; pass it
+as `--region 0 0 1080 <bottom>` with `--top 0`, and the colour of the page
+below the region as `--background`. Leave the title out when the page shows
+it. `--footer` says in words where the whole recording is ("The whole sermon
+on example.org"); a link in the post is what viewers can tap, the footer
+only names the site. Do not animate the player on the picture: a short over a
+still picture moves only by its subtitles. If the recording is under a
+licence that forbids changes, say so before cutting: a short is a change.
+
 **Labels and title.** A label names the person in a region; use names only as
 the recording or the user gives them, never guessed. `--title` is one short
 line above the picture, at most 60 characters; suggest one from what is
-said. `--tagline` (the event, the organisation) and `--accent` (its colour as
-six hex digits) only if the user gives them.
+said. `--tagline` (the event, the organisation), `--footer` (where the whole
+recording is) and `--accent` (the colour of both, as six hex digits) only if
+the user gives them or they come from the page in the picture.
 
 Write the passages into `<stem>.gist.md`, in a section **Short** with a table
 (from, to, the words, length) and below it a code block marked
@@ -293,9 +312,11 @@ only this one. Then check the layout:
 python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" short "<video>" --subs "<subtitles>" --clips "<folder of the video>/<stem>.gist.md" --out "<folder of the video>/<stem>-short.mp4" --audio-track <n> --region <x> <y> <w> <h> --label "<name>" --title "<title>" --preview
 ```
 
-It prints the path of a picture of the portrait frame with title, labels and
-the first subtitle. Read it: no face cut off, every label on the right
-person, the subtitle readable. Show the user the table and the picture, and
+For an audio file, replace `--region … --title …` with `--image "<picture>"
+--region 0 0 1080 <bottom> --top 0 --background <RRGGBB> --footer "<line>"`.
+It prints the path of a picture of the portrait frame with title, labels,
+footer and the first subtitle. Read it: no face cut off, every label on the
+right person, the subtitle readable. Show the user the table and the picture, and
 ask with `AskUserQuestion` whether to cut it ("Cut it (Recommended)", "Change
 the passages", "Change the layout"). Then run the same call without
 `--preview`, with `run_in_background`; it takes seconds. If the output file

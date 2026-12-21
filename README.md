@@ -18,7 +18,9 @@ same, and a subtitle track you can switch on carries what is said.
 
 For social media it cuts a short as well: a few passages at their exact
 times, in the order you choose, in portrait format with the spoken text
-burned into the picture.
+burned into the picture. An audio recording, such as a sermon or a podcast,
+gets a still picture instead, for example the page where the whole recording
+can be heard, and a line saying where that is.
 
 ```
 in cut from 00:00 | original from 07:13 | The floor plan with the wrong square metres
@@ -91,7 +93,7 @@ If another plugin already uses the name, the skill is `/gistcut:gistcut`.
 
 Claude writes the summary and the chapter titles in the language you write in,
 whatever the language of the recording. An audio file gets a summary and no
-cut.
+cut, but it can get a short over a still picture.
 
 For a short, ask for one, with a length if 60 seconds is not what you want:
 
@@ -104,6 +106,12 @@ with the strongest line, and looks at a picture of the video to choose what
 goes into the portrait frame: the speaker, both tiles of a video call, or the
 whole picture. It shows you the passages and a preview picture of the layout
 before the short is cut into `talk-short.mp4`.
+
+For an audio file, give Claude a picture to show, or let it take a screenshot
+of the page where the whole recording is published, if it has a browser tool.
+That page is what a viewer finds after tapping the link in the post, so the
+short shows them where they are going. A footer line below the subtitles can
+say the same in words.
 
 ## Example
 
@@ -247,17 +255,19 @@ options:
 
 ```
 usage: gistcut.py short [-h] --subs FILE [--clip FROM TO TITLE] [--clips FILE]
-                        --out FILE [--region X Y W H] [--label TEXT]
-                        [--title TEXT] [--tagline TEXT] [--accent RRGGBB]
-                        [--audio-track N] [--preview] [--dry-run] [--force]
-                        video
+                        --out FILE [--region X Y W H] [--image FILE] [--top Y]
+                        [--label TEXT] [--title TEXT] [--tagline TEXT]
+                        [--accent RRGGBB] [--footer TEXT]
+                        [--background RRGGBB] [--audio-track N] [--preview]
+                        [--dry-run] [--force]
+                        media
 
 positional arguments:
-  video                 video file
+  media                 video file, or an audio file with --image
 
 options:
   -h, --help            show this help message and exit
-  --subs FILE           subtitles of the video, .vtt or .srt
+  --subs FILE           subtitles of the recording, .vtt or .srt
   --clip FROM TO TITLE  times as seconds or h:mm:ss, and a title; repeatable;
                         the short keeps this order
   --clips FILE          clips from a file, one per line as FROM TO TITLE; in a
@@ -265,10 +275,17 @@ options:
   --out FILE            output .mp4
   --region X Y W H      part of the picture in pixels; repeatable, stacked top
                         to bottom (default: the whole picture)
+  --image FILE          still picture (.png, .jpg, .webp) shown instead of the
+                        recording's; needed for an audio file
+  --top Y               where the picture starts, in pixels from the top of
+                        the frame (default: below the title, or centred)
   --label TEXT          name shown on a region, one per --region
   --title TEXT          line above the picture
   --tagline TEXT        smaller line below the title
-  --accent RRGGBB       colour of the tagline (default CCCCCC)
+  --accent RRGGBB       colour of the tagline and the footer (default CCCCCC)
+  --footer TEXT         line below the subtitles for the whole short, such as
+                        where the full recording is
+  --background RRGGBB   colour around the picture (default 111111)
   --audio-track N       audio stream, from 0 (default 0)
   --preview             write one picture of the layout to the cache folder
                         instead, and print its path
@@ -300,6 +317,15 @@ the border. A short of both tiles, with a name on each:
 gistcut.py short call.mp4 --subs call.vtt --clips call.gist.md --out call-short.mp4 \
   --region 962 266 956 546 --region 2 266 956 546 \
   --label "First speaker" --label "Second speaker" --title "The title"
+```
+
+A short of a sermon on audio, over the top 1106 pixels of a screenshot of its
+page (1080x1920), with the grey of that page around it:
+
+```
+gistcut.py short sermon.mp3 --subs sermon.vtt --clips sermon.gist.md --out sermon-short.mp4 \
+  --image page.png --region 0 0 1080 1106 --top 0 --background 27272A \
+  --accent CF733C --footer "The whole sermon on example.org"
 ```
 
 ## How a cut is made
@@ -360,7 +386,12 @@ gistcut.py short call.mp4 --subs call.vtt --clips call.gist.md --out call-short.
   and stacked below the one before; without `--region` the whole picture is
   used. With a title, the stack starts below it at y 420;
   a stack too tall for that is centred, with the title on the picture, and a
-  stack taller than the frame is scaled down.
+  stack taller than the frame is scaled down. `--top` sets where the stack
+  starts instead, and `--background` the colour around it.
+- **A still picture for audio.** With `--image`, the regions come from that
+  picture instead of the recording's, and it stays the same for the whole
+  short, at 25 frames per second. That is the only way to make a short of an
+  audio file; the cover image an MP3 may carry is not used.
 - **Burned-in subtitles.** What is said appears in pieces of up to 26
   characters, broken after a sentence, after a comma, and before a pause of
   more than 1 second, in white with a black outline. With two or more regions
@@ -370,6 +401,9 @@ gistcut.py short call.mp4 --subs call.vtt --clips call.gist.md --out call-short.
   first piece starts with a capital letter. Title, tagline and labels are
   drawn by libass as well; text that would be markup there, such as `{`, is
   shown as written.
+- **A footer.** `--footer` puts one line in the accent colour below the
+  subtitles for the whole short, 200 pixels lower, or below the picture when
+  the subtitles sit on a seam, at most at y 1660.
 - **Sound.** Normalized to -14 LUFS, the level most platforms play speech at,
   AAC at 160 kbit/s. H.264 at CRF 20.
 - **Checked before it is placed.** ffprobe has to find one H.264 picture of
@@ -388,9 +422,9 @@ gistcut.py short call.mp4 --subs call.vtt --clips call.gist.md --out call-short.
   subtitles and re-encodes with the settings above, keeping one audio track.
   In a cut nothing is drawn into the picture; captions and subtitles are
   separate tracks. A short is the one place where text goes into the
-  picture, in a fixed layout: regions stacked, title, labels and subtitles.
-  There are no fonts or templates to choose, no music, no zoom or tracking of
-  a face.
+  picture, in a fixed layout: regions stacked, title, labels, subtitles and a
+  footer. There are no fonts or templates to choose, no music, no waveform,
+  no zoom or tracking of a face.
 
 Known limits:
 

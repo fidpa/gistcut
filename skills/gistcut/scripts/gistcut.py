@@ -11,8 +11,8 @@ Subcommands, used by the gistcut skill for Claude Code and usable on their own:
                        one chapter and one caption per clip, and the subtitles of
                        the cut; or one file per clip with --split
     frame VIDEO        one picture of the recording, and where its content lies
-    short VIDEO        clips cut at the exact times, in portrait format, with
-                       burned-in subtitles
+    short MEDIA        clips cut at the exact times, in portrait format, with
+                       burned-in subtitles; an audio file over a still picture
 
 Only the standard library is used. ffmpeg and ffprobe are needed for `cut`,
 `frame`, `short` and `transcribe`, whisper-cli (whisper.cpp) only for
@@ -45,7 +45,7 @@ from fractions import Fraction
 from pathlib import Path
 from types import FrameType
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 logger = logging.getLogger("gistcut")
 
@@ -77,8 +77,12 @@ SHORT_WIDTH = 26  # characters of spoken text shown at once
 SHORT_FADE = 0.04  # seconds of sound fading in and out at each hard cut
 SHORT_MIN = 0.5  # shorter clips are an input error
 SHORT_LOUDNESS = -14  # LUFS, the level most platforms play speech at
-SHORT_LABEL = 60  # characters of a title, tagline or label
+SHORT_LABEL = 60  # characters of a title, tagline, label or footer
 SHORT_FONT = "Arial"
+SHORT_FOOTER = 200  # pixels from the subtitles down to the footer line
+SHORT_FOOTER_MAX = 1660  # lowest centre of the footer line
+SHORT_IMAGE_FPS = 25  # frame rate of a short made over a still picture
+SHORT_BACKGROUND = "111111"  # colour around the picture
 SENTENCE_PAUSE = 2.0  # seconds without words that end a line of `--sentences`
 
 CUE_PATTERN = re.compile(
@@ -797,10 +801,11 @@ class Placed:
 
 @dataclass
 class Layout:
-    """The regions on the portrait frame and the centre of the subtitles."""
+    """The regions on the portrait frame, the centre of the subtitles and of the footer."""
 
     placed: list[Placed]
     caption_y: int
+    footer_y: int = SHORT_FOOTER_MAX
 
 
 def _even(value: float) -> int:
@@ -822,37 +827,50 @@ def check_region(values: Sequence[int], width: int, height: int) -> Region:
     return Region(x, y, w, h)
 
 
-def short_layout(regions: list[Region], header: bool) -> Layout:
+def short_layout(regions: list[Region], header: bool, top: int | None = None) -> Layout:
     """Stacks the regions top to bottom on the 1080x1920 frame.
 
     Every region is scaled to the full width. With a title the stack starts
-    at y 420 below it, without one it is centred. A stack too tall for the
-    space below the title is centred on the frame instead, and the title
-    stands on the picture; a stack taller than the frame is scaled down to
-    its height. The subtitles go on the seam between the first two regions,
-    where they cover no face, or with one region below the picture, at most
-    at y 1300, because platforms put their own buttons over the bottom.
+    at y 420 below it, without one it is centred; `top` sets the start
+    instead. A stack too tall for the space below the title is centred on
+    the frame instead, and the title stands on the picture; a stack taller
+    than the frame is scaled down to its height. The subtitles go on the seam
+    between the first two regions, where they cover no face, or with one
+    region below the picture, at most at y 1300, because platforms put their
+    own buttons over the bottom. The footer line stands 200 pixels below the
+    subtitles, or below the stack when the subtitles are on a seam, at most
+    at y 1660.
+
+    Raises:
+        InputError: if the stack starting at `top` reaches past the bottom.
     """
     sizes = [(SHORT_W, SHORT_W * r.h / r.w) for r in regions]
     stack = sum(h for _w, h in sizes)
     if stack > SHORT_H:
         sizes = [(w * SHORT_H / stack, h * SHORT_H / stack) for w, h in sizes]
         stack = SHORT_H
-    if header and stack <= SHORT_H - SHORT_TOP:
-        top = SHORT_TOP
+    if top is not None:
+        if top < 0 or top + stack > SHORT_H + 1:
+            raise InputError(f"--top {top}: the picture of {stack:.0f} pixels does not fit below it")
+        start: float = top
+    elif header and stack <= SHORT_H - SHORT_TOP:
+        start = SHORT_TOP
     else:
-        top = (SHORT_H - stack) / 2
+        start = (SHORT_H - stack) / 2
     placed = []
-    y = top
+    y = start
     for r, (w, h) in zip(regions, sizes, strict=True):
         x = round((SHORT_W - w) / 4) * 2
         placed.append(Placed(r, x, round(y / 2) * 2, _even(w), _even(h)))
         y += h
+    bottom = placed[-1].y + placed[-1].h
     if len(placed) > 1:
         caption_y = placed[0].y + placed[0].h
+        footer_y = min(bottom + 90, SHORT_FOOTER_MAX)
     else:
-        caption_y = min(placed[0].y + placed[0].h + 110, SHORT_CAPTION_Y)
-    return Layout(placed, caption_y)
+        caption_y = min(bottom + 110, SHORT_CAPTION_Y)
+        footer_y = min(caption_y + SHORT_FOOTER, SHORT_FOOTER_MAX)
+    return Layout(placed, caption_y, footer_y)
 
 
 def short_chunks(words: list[Cue]) -> list[list[Cue]]:
@@ -948,13 +966,15 @@ def ass_document(
     tagline: str = "",
     labels: Sequence[str] = (),
     accent: str = "CCCCCC",
+    footer: str = "",
 ) -> str:
     """The ASS file that libass draws onto the short.
 
     The title and the tagline stand centred above the picture, the labels in
     a dark box in a corner of their region: the first at the top, every other
     one at the bottom, away from the subtitles on the seam. The spoken text is
-    white with a black outline, centred on `layout.caption_y`.
+    white with a black outline, centred on `layout.caption_y`. The footer
+    stands in the accent colour on `layout.footer_y` for the whole short.
     """
     styles = [
         f"Style: Spoken,{SHORT_FONT},74,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
@@ -965,9 +985,13 @@ def ass_document(
         "1,0,0,0,100,100,2,0,1,2,0,5,60,60,0,1",
         f"Style: Label,{SHORT_FONT},34,&H00FFFFFF,&H00FFFFFF,&H90000000,&H90000000,"
         "1,0,0,0,100,100,0,0,3,8,0,7,0,0,0,1",
+        f"Style: Footer,{SHORT_FONT},42,{_ass_colour(accent)},&H00FFFFFF,&H00000000,&H00000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,5,60,60,0,1",
     ]
     whole = f"0:00:00.00,{_ass_time(length)}"
     events = []
+    if footer:
+        events.append(f"Dialogue: 1,{whole},Footer,,0,0,0,,{{\\pos(540,{layout.footer_y})}}{ass_text(footer)}")
     if title:
         events.append(f"Dialogue: 1,{whole},Title,,0,0,0,,{{\\pos(540,250)}}{ass_text(title)}")
     if tagline:
@@ -1004,7 +1028,9 @@ def ass_document(
     )
 
 
-def layout_graph(source: str, layout: Layout, fps: Fraction, ass: str) -> str:
+def layout_graph(
+    source: str, layout: Layout, fps: Fraction, ass: str, background: str = SHORT_BACKGROUND
+) -> str:
     """Filters that put the regions of `[source]` on the portrait frame and draw the ASS file.
 
     The ASS file name is relative: ffmpeg runs in the working folder, so no
@@ -1015,7 +1041,7 @@ def layout_graph(source: str, layout: Layout, fps: Fraction, ass: str) -> str:
     for k, p in enumerate(layout.placed):
         r = p.region
         parts.append(f"[s{k}]crop={r.w}:{r.h}:{r.x}:{r.y},scale={p.w}:{p.h},setsar=1[p{k}]")
-    parts.append(f"color=c=0x111111:s={SHORT_W}x{SHORT_H}:r={fps.numerator}/{fps.denominator}[bg]")
+    parts.append(f"color=c=0x{background}:s={SHORT_W}x{SHORT_H}:r={fps.numerator}/{fps.denominator}[bg]")
     below = "bg"
     for k, p in enumerate(layout.placed):
         parts.append(f"[{below}][p{k}]overlay={p.x}:{p.y}:shortest=1[o{k}]")
@@ -1024,24 +1050,41 @@ def layout_graph(source: str, layout: Layout, fps: Fraction, ass: str) -> str:
     return ";".join(parts)
 
 
-def short_graph(d: list[float], layout: Layout, fps: Fraction, ass: str, track: int = 0, video: int = 0) -> str:
+def short_graph(
+    d: list[float],
+    layout: Layout,
+    fps: Fraction,
+    ass: str,
+    track: int = 0,
+    video: int = 0,
+    image: int | None = None,
+    background: str = SHORT_BACKGROUND,
+) -> str:
     """The filter_complex of a short: hard cuts, the portrait layout, even loudness.
 
     Every clip is brought to a constant frame rate and trimmed to its length;
     its sound fades in and out over 0.04 s, so the hard cut does not click.
-    The joined sound is brought to -14 LUFS. Outputs: `[vout]` and `[aout]`.
+    With `image`, the input of that number is a still picture looped for the
+    whole short, and the clips give only their sound. The joined sound is
+    brought to -14 LUFS. Outputs: `[vout]` and `[aout]`.
     """
     parts = []
     rate = f"fps={fps.numerator}/{fps.denominator}"
     for i, di in enumerate(d):
-        parts.append(f"[{i}:v:{video}]{rate},trim=duration={di:.6f},setpts=PTS-STARTPTS[v{i}]")
+        if image is None:
+            parts.append(f"[{i}:v:{video}]{rate},trim=duration={di:.6f},setpts=PTS-STARTPTS[v{i}]")
         parts.append(
             f"[{i}:a:{track}]atrim=duration={di:.6f},asetpts=PTS-STARTPTS,aresample=48000,"
             f"afade=t=in:d={SHORT_FADE},afade=t=out:st={di - SHORT_FADE:.6f}:d={SHORT_FADE}[a{i}]"
         )
-    joined = "".join(f"[v{i}][a{i}]" for i in range(len(d)))
-    parts.append(f"{joined}concat=n={len(d)}:v=1:a=1[vc][ac]")
-    parts.append(layout_graph("vc", layout, fps, ass))
+    if image is None:
+        joined = "".join(f"[v{i}][a{i}]" for i in range(len(d)))
+        parts.append(f"{joined}concat=n={len(d)}:v=1:a=1[vc][ac]")
+    else:
+        joined = "".join(f"[a{i}]" for i in range(len(d)))
+        parts.append(f"{joined}concat=n={len(d)}:v=0:a=1[ac]")
+        parts.append(f"[{image}:v]{rate},trim=duration={sum(d):.6f},setpts=PTS-STARTPTS[vc]")
+    parts.append(layout_graph("vc", layout, fps, ass, background))
     parts.append(f"[ac]loudnorm=I={SHORT_LOUDNESS}:TP=-1.5:LRA=11,aresample=48000[aout]")
     return ";".join(parts)
 
@@ -1520,7 +1563,9 @@ def _duration(entry: dict) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def probe(ffprobe: str, video: Path, track: int | None) -> Source:
+def probe(
+    ffprobe: str, video: Path, track: int | None, need: str = "cut needs a video, not an audio file"
+) -> Source:
     """Reads the usable duration, the frame rate and the picture stream.
 
     Cover images (`attached_pic`) do not count as picture. The duration is the
@@ -1550,7 +1595,7 @@ def probe(ffprobe: str, video: Path, track: int | None) -> Source:
         i for i, s in enumerate(videos) if not s.get("disposition", {}).get("attached_pic")
     ]
     if not pictures:
-        raise InputError(f"{video.name}: no video picture; cut needs a video, not an audio file")
+        raise InputError(f"{video.name}: no video picture; {need}")
     if track is not None and track >= len(audios):
         raise InputError(f"--audio-track {track}: the video has {len(audios)} audio stream(s)")
     picture = videos[pictures[0]]
@@ -2038,10 +2083,55 @@ def probe_picture(ffprobe: str, video: Path, track: int | None = None) -> Source
     Raises:
         InputError: as `probe`, and if the picture has no size.
     """
-    source = probe(ffprobe, video, track)
+    source = probe(ffprobe, video, track, "for an audio file, give a still picture with --image")
     if not (source.width and source.height):
         raise InputError(f"{video.name}: ffprobe reports no picture size")
     return source
+
+
+def probe_sound(ffprobe: str, media: Path, track: int) -> float:
+    """The length of an audio stream; a picture beside it does not matter.
+
+    Raises:
+        InputError: if the file has not that many audio streams or no duration.
+    """
+    done = execute(
+        [
+            ffprobe, "-v", "error",
+            "-show_entries", "stream=codec_type,duration:format=duration",
+            "-of", "json", str(media),
+        ],
+        TIMEOUT_PROBE,
+    )
+    data = json.loads(done.stdout)
+    audios = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
+    if track >= len(audios):
+        raise InputError(f"--audio-track {track}: {media.name} has {len(audios)} audio stream(s)")
+    duration = _duration(audios[track]) or _duration(data.get("format", {}))
+    if duration is None:
+        raise InputError(f"{media.name}: ffprobe reports no duration")
+    return duration
+
+
+def image_size(ffprobe: str, image: Path) -> tuple[int, int]:
+    """Width and height of a still picture.
+
+    Raises:
+        InputError: if ffprobe finds no picture in the file.
+    """
+    done = execute(
+        [
+            ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "json", str(image),
+        ],
+        TIMEOUT_PROBE,
+    )
+    streams = json.loads(done.stdout).get("streams", [])
+    width = int(streams[0].get("width") or 0) if streams else 0
+    height = int(streams[0].get("height") or 0) if streams else 0
+    if not (width and height):
+        raise InputError(f"{image.name}: ffprobe finds no picture")
+    return width, height
 
 
 def has_filter(ffmpeg: str, name: str) -> bool:
@@ -2098,12 +2188,14 @@ def run_short(args: argparse.Namespace) -> int:
     """Cuts the clips at their exact times into a portrait MP4 with burned-in subtitles.
 
     The clips keep the order they are given in, because a short opens with its
-    strongest line. With --preview only one picture of the layout is written,
-    to the cache folder, and its path printed.
+    strongest line. With --image the picture is that still instead of the
+    recording's, so an audio file works too. With --preview only one picture
+    of the layout is written, to the cache folder, and its path printed.
     """
     video = existing_file(args.video)
     subs = existing_file(args.subs, (".vtt", ".srt"))
-    inputs = [video, subs]
+    image = existing_file(args.image, (".png", ".jpg", ".jpeg", ".webp")) if args.image else None
+    inputs = [video, subs] + ([image] if image else [])
     wished = requested_clips(args, inputs, "gistcut-short")
     out = output_path(args.out, ".mp4", args.force or args.preview, tuple(inputs))
     if args.audio_track < 0:
@@ -2116,6 +2208,9 @@ def run_short(args: argparse.Namespace) -> int:
         raise InputError("--label: at most one label per --region")
     if not ACCENT_PATTERN.fullmatch(args.accent):
         raise InputError("--accent must be a colour as six hex digits, such as CF733C")
+    if not ACCENT_PATTERN.fullmatch(args.background):
+        raise InputError("--background must be a colour as six hex digits, such as 27272A")
+    footer = check_text("--footer", args.footer or "")
     clips = [Clip(b, f, t) for b, f, t in wished]
     for c in clips:
         if c.end - c.start < SHORT_MIN:
@@ -2134,37 +2229,47 @@ def run_short(args: argparse.Namespace) -> int:
     ffprobe = program("ffprobe", FFMPEG_HINT)
     if not has_filter(ffmpeg, "subtitles"):
         raise InputError(f"{ffmpeg} has no subtitles filter; {LIBASS_HINT}")
-    source = probe_picture(ffprobe, video, args.audio_track)
+    if image is None:
+        source = probe_picture(ffprobe, video, args.audio_track)
+        width, height, fps, duration = source.width, source.height, source.fps, source.duration
+        video_index = source.video_index
+    else:
+        duration = probe_sound(ffprobe, video, args.audio_track)
+        width, height = image_size(ffprobe, image)
+        fps, video_index = Fraction(SHORT_IMAGE_FPS), 0
     for c in clips:
-        if c.end > source.duration:
-            raise InputError(f"{c.title}: ends after the end of the video ({clock(source.duration)})")
-    regions = [check_region(r, source.width, source.height) for r in regions_raw] or [
-        Region(0, 0, source.width, source.height)
-    ]
-    layout = short_layout(regions, bool(title or tagline))
-    d = lengths(clips, source.fps)
+        if c.end > duration:
+            raise InputError(f"{c.title}: ends after the end of the recording ({clock(duration)})")
+    regions = [check_region(r, width, height) for r in regions_raw] or [Region(0, 0, width, height)]
+    layout = short_layout(regions, bool(title or tagline), args.top)
+    d = lengths(clips, fps)
     if any(di <= 2 * SHORT_FADE for di in d):
         raise InputError("A clip is shorter than two frames")
     spoken = short_cues(words, clips, d)
     length = sum(d)
+    background = args.background.upper()
+
+    def document(cues: list[Cue], seconds: float) -> str:
+        return ass_document(cues, layout, seconds, title, tagline, labels, args.accent.upper(), footer)
 
     with work_folder() as tmp:
         folder = Path(tmp)
         if args.preview:
             sample = [(0.0, 1.0, spoken[0][2] if spoken else "Spoken text")]
-            (folder / "short.ass").write_text(
-                ass_document(sample, layout, 1.0, title, tagline, labels, args.accent.upper()),
-                encoding="utf-8",
-            )
-            at = clips[0].start + min(1.0, d[0] / 2)
+            (folder / "short.ass").write_text(document(sample, 1.0), encoding="utf-8")
+            if image is None:
+                at = clips[0].start + min(1.0, d[0] / 2)
+                picture = ["-ss", f"{at:.3f}", "-i", str(video)]
+            else:
+                picture = ["-loop", "1", "-t", "1", "-i", str(image)]
             png = folder / "preview.png"
             execute(
                 [
                     ffmpeg, "-nostdin", "-n", "-hide_banner", "-loglevel", "error",
-                    "-ss", f"{at:.3f}", "-i", str(video),
+                    *picture,
                     "-filter_complex",
-                    f"[0:v:{source.video_index}]setpts=PTS-STARTPTS[src];"
-                    + layout_graph("src", layout, source.fps, "short.ass"),
+                    f"[0:v:{video_index}]setpts=PTS-STARTPTS[src];"
+                    + layout_graph("src", layout, fps, "short.ass", background),
                     "-map", "[vout]", "-frames:v", "1", "-c:v", "png", str(png),
                 ],
                 TIMEOUT_CUT,
@@ -2172,17 +2277,21 @@ def run_short(args: argparse.Namespace) -> int:
             )
             print(keep_picture(png, f"{out.stem}-preview.png"))
             return 0
-        (folder / "short.ass").write_text(
-            ass_document(spoken, layout, length, title, tagline, labels, args.accent.upper()),
-            encoding="utf-8",
-        )
+        (folder / "short.ass").write_text(document(spoken, length), encoding="utf-8")
         command = [ffmpeg, "-nostdin", "-n", "-hide_banner", "-loglevel", "error"]
         for c, di in zip(clips, d, strict=True):
             command += ["-ss", f"{c.start:.3f}", "-t", f"{di + 0.1:.3f}", "-i", str(video)]
+        if image is not None:
+            command += [
+                "-loop", "1", "-framerate", str(SHORT_IMAGE_FPS), "-t", f"{length + 0.1:.3f}", "-i", str(image)
+            ]
         result = folder / "short.mp4"
         command += [
             "-filter_complex",
-            short_graph(d, layout, source.fps, "short.ass", args.audio_track, source.video_index),
+            short_graph(
+                d, layout, fps, "short.ass", args.audio_track, video_index,
+                len(clips) if image is not None else None, background,
+            ),
             "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
@@ -2295,8 +2404,8 @@ def parser() -> argparse.ArgumentParser:
     f.set_defaults(func=run_frame)
 
     s = sub.add_parser("short", help="clips at their exact times as a portrait MP4 with burned-in subtitles")
-    s.add_argument("video", help="video file")
-    s.add_argument("--subs", required=True, metavar="FILE", help="subtitles of the video, .vtt or .srt")
+    s.add_argument("video", metavar="media", help="video file, or an audio file with --image")
+    s.add_argument("--subs", required=True, metavar="FILE", help="subtitles of the recording, .vtt or .srt")
     s.add_argument(
         "--clip",
         nargs=3,
@@ -2320,11 +2429,38 @@ def parser() -> argparse.ArgumentParser:
         help="part of the picture in pixels; repeatable, stacked top to bottom "
         "(default: the whole picture)",
     )
+    s.add_argument(
+        "--image",
+        metavar="FILE",
+        help="still picture (.png, .jpg, .webp) shown instead of the recording's; "
+        "needed for an audio file",
+    )
+    s.add_argument(
+        "--top",
+        type=int,
+        metavar="Y",
+        help="where the picture starts, in pixels from the top of the frame "
+        "(default: below the title, or centred)",
+    )
     s.add_argument("--label", action="append", metavar="TEXT", help="name shown on a region, one per --region")
     s.add_argument("--title", metavar="TEXT", help="line above the picture")
     s.add_argument("--tagline", metavar="TEXT", help="smaller line below the title")
     s.add_argument(
-        "--accent", default="CCCCCC", metavar="RRGGBB", help="colour of the tagline (default CCCCCC)"
+        "--accent",
+        default="CCCCCC",
+        metavar="RRGGBB",
+        help="colour of the tagline and the footer (default CCCCCC)",
+    )
+    s.add_argument(
+        "--footer",
+        metavar="TEXT",
+        help="line below the subtitles for the whole short, such as where the full recording is",
+    )
+    s.add_argument(
+        "--background",
+        default=SHORT_BACKGROUND,
+        metavar="RRGGBB",
+        help=f"colour around the picture (default {SHORT_BACKGROUND})",
     )
     s.add_argument("--audio-track", type=int, default=0, metavar="N", help="audio stream, from 0 (default 0)")
     s.add_argument(

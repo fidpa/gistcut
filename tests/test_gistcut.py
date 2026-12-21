@@ -853,6 +853,33 @@ def test_layout_too_tall_is_scaled_down():
     assert all(p.w == 640 and p.x == 220 for p in layout.placed)
 
 
+def test_layout_from_the_top_with_a_footer():
+    page = g.short_layout([g.Region(0, 0, 1080, 1106)], header=False, top=0)
+    p = page.placed[0]
+    assert (p.x, p.y, p.w, p.h) == (0, 0, 1080, 1106)
+    assert page.caption_y == 1216
+    assert page.footer_y == 1416
+    tiles = g.short_layout([g.Region(0, 0, 640, 360)] * 2, header=False)
+    assert tiles.footer_y == 352 + 2 * 608 + 90  # below the stack, the subtitles are on the seam
+    tall = g.short_layout([g.Region(0, 0, 640, 360)] * 2, header=True)
+    assert tall.footer_y == g.SHORT_FOOTER_MAX  # 420 + 1216 + 90 would be too low
+    low = g.short_layout([g.Region(0, 0, 1080, 600)], header=False, top=1200)
+    assert low.caption_y == 1300 and low.footer_y == 1500
+    with pytest.raises(g.InputError, match="--top 1400"):
+        g.short_layout([g.Region(0, 0, 1080, 600)], header=False, top=1400)
+
+
+def test_short_graph_over_a_still_picture():
+    layout = g.short_layout([g.Region(0, 0, 1080, 1106)], header=False, top=0)
+    graph = g.short_graph([2.0, 1.5], layout, Fraction(25), "short.ass", 0, 0, image=2, background="27272A")
+    assert "concat=n=2:v=0:a=1[ac]" in graph
+    assert "[2:v]fps=25/1,trim=duration=3.500000,setpts=PTS-STARTPTS[vc]" in graph
+    assert "color=c=0x27272A:" in graph
+    assert "[0:v" not in graph and "[1:v" not in graph  # the clips give only their sound
+    video = g.short_graph([2.0], layout, Fraction(25), "short.ass")
+    assert "concat=n=1:v=1:a=1[vc][ac]" in video and "color=c=0x111111:" in video
+
+
 def test_check_region():
     assert g.check_region([0, 180, 640, 360], 1280, 720) == g.Region(0, 180, 640, 360)
     for bad in ([700, 180, 640, 360], [0, 0, 10, 360], [-1, 0, 100, 100]):
@@ -868,6 +895,14 @@ def test_ass_document_places_labels_away_from_the_seam():
     assert "{\\pos(540,1028)}Hi" in doc
     assert "Tagline" in doc and "&H003C73CF" in doc  # the accent, as ASS writes it
     assert "Dialogue: 1,0:00:00.00,0:00:02.00,Title,,0,0,0,,{\\pos(540,250)}T" in doc
+    assert "Footer,," not in doc
+
+
+def test_ass_document_footer():
+    layout = g.short_layout([g.Region(0, 0, 1080, 1106)], header=False, top=0)
+    doc = g.ass_document([(0.0, 1.0, "Hi")], layout, 3.0, footer="All of it {here}", accent="CF733C")
+    assert "Dialogue: 1,0:00:00.00,0:00:03.00,Footer,,0,0,0,,{\\pos(540,1416)}All of it \uff5bhere\uff5d" in doc
+    assert "Style: Footer,Arial,42,&H003C73CF," in doc
 
 
 def test_content_bands_find_a_tile_in_black_borders():

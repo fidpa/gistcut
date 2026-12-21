@@ -14,8 +14,8 @@ days.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.4.x   | :white_check_mark: |
-| < 0.4   | :x:                |
+| 0.5.x   | :white_check_mark: |
+| < 0.5   | :x:                |
 
 ## Security Model
 
@@ -45,11 +45,13 @@ name nor a clip title can become a command or an option. Clip titles, from the
 command line or a `--clips` file, go into an ffmpeg metadata file and subtitle
 files, and so does the text of the subtitles; characters with a meaning there
 are escaped. Control characters are rejected in titles and removed from
-subtitles. A short draws its title, tagline, labels and subtitles from an ASS
-file; there `{` and `}` become their full-width forms and `\` is followed by
+subtitles. A short draws its title, tagline, labels, footer and subtitles from
+an ASS file; there `{` and `}` become their full-width forms and `\` is followed by
 an invisible word joiner, so no text can become a drawing command. ffmpeg
 runs in the working folder for a short and names that file without a path,
-so no path has to pass through the filter syntax. Whoever can put another
+so no path has to pass through the filter syntax. The still picture of
+`--image` is only read, and only files ending in `.png`, `.jpg`, `.jpeg` or
+`.webp` are taken; ffmpeg decodes it like any other input. Whoever can put another
 `ffmpeg`, `ffprobe` or `whisper-cli` earlier on your `PATH`, or set the
 `GISTCUT_*` variables above, decides what runs.
 
