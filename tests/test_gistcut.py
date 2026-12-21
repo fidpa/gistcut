@@ -189,9 +189,27 @@ def test_ordinal_and_abbreviation_do_not_end(bounds):
         ("11.", "Ich", True),
         ("8.", "Nobody", True),
         ("8.", None, True),
+        ("19.", "Jahrhundert", False),
+        ("1.", "Timotheus,", False),
+        ("9.", "Lukas", True),
     ],
 )
 def test_numbers_with_period(word, following, ends):
+    assert g.ends_sentence(word, following) is ends
+
+
+@pytest.mark.parametrize(
+    ("word", "following", "ends"),
+    [
+        ("usw.", "mit", False),
+        ("etc.", "and", False),
+        ("etc.", "Then", True),
+        ("a.", "where", False),
+        ("C.", "Nobody", True),
+        ("etc.", None, True),
+    ],
+)
+def test_abbreviations_that_may_end_a_sentence(word, following, ends):
     assert g.ends_sentence(word, following) is ends
 
 
@@ -232,6 +250,103 @@ def test_snap_kept_within_zero_and_duration():
 def test_snap_without_bound_in_window():
     c = g.snap(500.0, 600.0, ([0.0], [1000.0]), 2000.0)
     assert (c.start, c.end) == (500.0, 600.0)
+
+
+def test_snap_start_in_whole_seconds_means_the_second():
+    bounds = ([2.0, 10.4], [10.4, 20.0])
+    assert g.snap(10.0, 15.0, bounds, 100.0).start == pytest.approx(9.4)  # t=10 for 10.4
+    assert g.snap(10.1, 15.0, bounds, 100.0).start == pytest.approx(1.0)  # an exact time
+    assert g.snap(11.0, 15.0, bounds, 100.0).start == pytest.approx(9.4)
+
+
+def _word_cues(*words: tuple[float, float, str]) -> str:
+    return "WEBVTT\n\n" + "\n".join(
+        f"{g._srt_time(s)} --> {g._srt_time(e)}\n {w}\n" for s, e, w in words
+    )
+
+
+def _snapped(gap: float) -> "g.Clip":
+    """The middle sentence, 10 s to 14 s, with `gap` seconds of pause on both sides."""
+    text = _word_cues(
+        (5.0, 10.0 - gap, "Before."), (10.0, 12.0, "My"), (12.0, 14.0, "sentence."),
+        (14.0 + gap, 20.0, "After"), (20.0, 21.0, "that."),
+    )
+    words = g.read_words(text)
+    end = g.subtitles_end(text, words)
+    return g.snap(11.0, 13.0, g.sentence_bounds(words, end), end, "T", g.word_edges(text))
+
+
+@pytest.mark.parametrize(
+    ("gap", "start", "end", "sound_from", "sound_to"),
+    [
+        (0.0, 9.5, 14.5, 9.9, 14.0),  # no pause: 0.5 s of picture, neighbours silent
+        (0.3, 9.5, 14.5, 9.85, 14.3),
+        (0.7, 9.3, 14.7, 9.45, None),  # the pause is the padding; the last word fades out
+        (2.0, 9.0, 15.0, None, None),  # a long pause: 1 s as before
+    ],
+)
+def test_word_times_keep_neighbours_out(gap, start, end, sound_from, sound_to):
+    c = _snapped(gap)
+    assert (c.start, c.end) == pytest.approx((start, end))
+    assert c.sound_from == (None if sound_from is None else pytest.approx(sound_from))
+    assert c.sound_to == (None if sound_to is None else pytest.approx(sound_to))
+
+
+def test_no_word_edges_without_word_times():
+    assert g.word_edges(SRT) == ({}, {})  # several words per cue
+    assert g.word_edges(ROLLING) == ({}, {})  # word starts only
+
+
+def test_word_edges_use_the_times_of_the_bounds():
+    text = (FIXTURES / "whisper-cpp.vtt").read_text(encoding="utf-8")
+    starts, ends = g.sentence_bounds(g.read_words(text))
+    begins, finishes = g.word_edges(text)
+    assert begins and set(begins) <= set(starts) and set(finishes) <= set(ends)
+
+
+def test_merge_keeps_the_sound_of_the_outer_edges():
+    [c] = g.merge([g.Clip(10, 20, "A", 10.4, 19.6), g.Clip(19, 30, "B", 19.4, 29.6)])
+    assert (c.sound_from, c.sound_to) == (10.4, 29.6)
+    [c] = g.merge([g.Clip(10, 40, "A", 10.4, 39.6), g.Clip(19, 30, "B", 19.4, 29.6)])
+    assert (c.sound_from, c.sound_to) == (10.4, 39.6)
+
+
+def test_sound_filter():
+    assert g.sound_filter(g.Clip(10, 20, "A")) == ""
+    assert g.sound_filter(g.Clip(10, 20, "A", 10.4, 19.6)) == (
+        "afade=t=in:st=0.400:d=0.05,afade=t=out:st=9.550:d=0.05"
+    )
+    assert g.sound_filter(g.Clip(10, 19.5, "A", None, 19.6)) == ""  # cut before the next word
+
+
+def test_subtitles_leave_out_what_is_silent():
+    clip = g.Clip(10, 20, "A", 10.4, 19.6)
+    items = [(9.0, 10.3, "before"), (10.5, 19.5, "mine"), (19.6, 22.0, "after")]
+    assert g.subtitles_in_cut(items, [clip], [10.0]) == [(0.5, 9.5, "mine")]
+
+
+# ===== Language of the subtitles =====
+
+
+@pytest.mark.parametrize(
+    ("text", "stem", "code"),
+    [
+        ("WEBVTT\nKind: captions\nLanguage: en\n\n", "talk", "eng"),
+        ("WEBVTT\nLanguage: de\n\n", "talk.en", "deu"),  # the header comes first
+        ("WEBVTT\n\n", "talk.de", "deu"),
+        ("1\n", "talk.en-GB", "eng"),
+        ("WEBVTT\n\n", "talk", None),
+        ("WEBVTT\n\n", "talk.new", None),  # not a language
+        ("WEBVTT\n\n00:01.000 --> 00:02.000\nLanguage: de\n", "talk", None),  # spoken text
+    ],
+)
+def test_subtitle_language(text, stem, code):
+    assert g.subtitle_language(text, stem) == code
+
+
+def test_language_code():
+    assert g.language_code("DE") == g.language_code("deu") == "deu"
+    assert g.language_code("german") is None
 
 
 # ===== Merging =====

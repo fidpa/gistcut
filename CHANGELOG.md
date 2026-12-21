@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-21
+
+### Added
+- **The subtitle track of a cut names its language**, so menus list it as
+  "German" instead of "Unknown language". The language comes from the new
+  option `--language`, from the header of a `.vtt` file, or from a file name
+  such as `talk.de.srt`
+- **`transcribe` writes the language into the header** of the `.vtt` file,
+  unless it is `auto`
+
+### Changed
+- **Words of the neighbouring sentences are no longer heard in a cut** made
+  from a transcript with one word per cue, as `transcribe` writes them. The
+  clip keeps the pause around its sentences, at least 0.5 and at most 1
+  second; what the speaker says there before or after is silent and left out
+  of the subtitles. Cuts from other subtitles keep 1 second on both sides
+
+### Fixed
+- **A clip no longer starts one sentence early** when `FROM` is the rounded
+  down time that `transcript` prints
+- **"im 19. Jahrhundert" and "1. Timotheus" no longer end a sentence**, and
+  neither do "etc.", "usw." and single letters such as "a." before a word in
+  lower case
+
 ## [0.5.0] - 2026-12-21
 
 ### Added
@@ -146,6 +170,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generated video, Ruff, `claude plugin validate --strict`, and one version
   in `plugin.json`, the script and this file
 
+[0.6.0]: https://github.com/fidpa/gistcut/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/fidpa/gistcut/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/fidpa/gistcut/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/fidpa/gistcut/compare/v0.2.1...v0.3.0

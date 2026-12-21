@@ -196,7 +196,7 @@ options:
 usage: gistcut.py cut [-h] --subs FILE [--clip FROM TO TITLE] [--clips FILE]
                       --out FILE [--split] [--audio-track N]
                       [--from-label WORD] [--no-captions] [--no-subtitles]
-                      [--dry-run] [--force]
+                      [--language LANG] [--dry-run] [--force]
                       video
 
 positional arguments:
@@ -217,6 +217,8 @@ options:
   --no-captions         leave out the caption track that names each clip
   --no-subtitles        leave out the subtitle track with what is said in the
                         cut
+  --language LANG       language of the subtitles, such as en or de (default:
+                        as named in the subtitle file or its name)
   --dry-run             snap and list the chapters only
   --force               replace an existing output file
 ```
@@ -331,11 +333,20 @@ gistcut.py short sermon.mp3 --subs sermon.vtt --clips sermon.gist.md --out sermo
 ## How a cut is made
 
 - **Snapping.** A clip starts at the last sentence start at or before `FROM`
-  and ends at the first sentence end at or after `TO`, each moved outward by
-  1 second. Sentence boundaries come from the subtitles: a word ending in `.`,
-  `?` or `!`, except abbreviations such as "e.g." or "z.B." and German ordinals
-  ("am 1. August"). If there is no boundary within 60 seconds, the time stays
-  as given and the script warns.
+  and ends at the first sentence end at or after `TO`, each moved outward by up
+  to 1 second. A `FROM` in whole seconds also means a sentence that starts
+  within that second, because the transcript rounds its times down. Sentence
+  boundaries come from the subtitles: a word ending in `.`, `?` or `!`, except
+  abbreviations such as "e.g." or "z.B.", "etc." and single letters before a
+  word in lower case, and German ordinals ("am 1. August", "im 19.
+  Jahrhundert"). If there is no boundary within 60 seconds, the time stays as
+  given and the script warns.
+- **Silent neighbours.** With one word per cue, as `transcribe` writes them,
+  the pause between two sentences is known. The clip then keeps that pause, at
+  least 0.5 seconds for the crossfade and at most 1 second. If a word of the
+  sentence before or after is spoken in that stretch, the picture runs on and
+  the sound is switched off. With other subtitles the clip is 1 second longer
+  on both sides, and you may hear a neighbouring word there.
 - **Merging.** Clips that overlap after snapping become one clip with both
   titles.
 - **One ffmpeg run.** The script seeks into the video once per clip, brings
@@ -360,7 +371,10 @@ gistcut.py short sermon.mp3 --subs sermon.vtt --clips sermon.gist.md --out sermo
   two lines at most, ending with a sentence or a pause of more than 1 second.
   The track is off until you switch it on. Players show one subtitle track at
   a time, so this one repeats the caption above the spoken line while a
-  caption shows. `--no-subtitles` leaves it out.
+  caption shows. The track names its language, so that menus can list it: from
+  `--language`, from the line `Language:` at the top of a `.vtt` file, which
+  `transcribe` writes, or from a file name such as `talk.de.srt`.
+  `--no-subtitles` leaves the track out.
 - **One file per clip.** With `--split`, every clip becomes a file of its own,
   `talk-gistcut-01.mp4` for `--out talk-gistcut.mp4` and so on, without
   crossfades and chapters, with the chapter title as the file's title and the
@@ -436,8 +450,11 @@ Known limits:
 - Subtitles without punctuation give no sentence boundaries; clips then start
   and end where you asked, and the script warns.
 - A number of one or two digits followed by a period is read as an ordinal
-  when a lower-case word or a month follows ("am 19. wieder"), otherwise as the
-  end of a sentence.
+  when a lower-case word, a month or one of about 40 German nouns follows ("am
+  19. wieder", "im 19. Jahrhundert"), otherwise as the end of a sentence.
+- Silent neighbours rely on the word times of whisper.cpp. In two German
+  recordings they were off by 0.1 to 0.2 seconds, so a trace of a neighbouring
+  word can remain where there is no pause between the sentences.
 - Every clip holds its own decoder in memory during the cut. From a 4K source,
   8 clips took 11 GB; prefer fewer, longer passages there, or `--split`, which
   encodes one clip at a time.
@@ -451,8 +468,9 @@ Known limits:
   lets you switch them off depends on the player; for a cut without them, use
   `--no-captions`.
 - In AVFoundation the subtitle track is off by default; switched on, it
-  replaces the caption track, which is why it repeats the captions. Both
-  tracks have no language tag, so menus list them as an unknown language.
+  replaces the caption track, which is why it repeats the captions. The
+  caption track has no language tag, because your titles may be in another
+  language than the recording; menus list it as an unknown language.
 - Shorts use the font Arial. Where it is missing, as on most Linux systems,
   libass takes the closest font it finds. A short has not been uploaded to a
   platform in testing; the subtitles stay out of the bottom third,

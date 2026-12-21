@@ -1,6 +1,6 @@
 {
   "name": "gistcut",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Summarize long local recordings from their subtitles or a whisper.cpp transcript, then cut the highlights you pick into one MP4 with crossfades, chapters and captions, or into a portrait short with burned-in subtitles, also from an audio file over a still picture.",
   "author": {
     "name": "fidpa",

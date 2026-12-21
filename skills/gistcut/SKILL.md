@@ -188,6 +188,10 @@ script stops with exit 2; ask the user before adding `--force`. If the user
 later wants to change the cut, edit the block and run the same call with
 `--force`.
 
+Player menus list the subtitles by language. The script reads it from the
+header of a `.vtt` file or from a name such as `talk.de.srt`; if neither names
+it, add `--language <code>` with the language of the subtitles (`en`, `de`).
+
 If the user wants the passages as separate files, for instance to pass single
 passages on, add `--split`: each passage becomes `<stem>-gistcut-01.mp4`,
 `-02` and so on, without crossfades and chapters.
@@ -198,9 +202,10 @@ Higher resolutions take longer, and every clip holds its own decoder in memory
 (8 clips from a 4K source: 11 GB measured), so for a 4K source suggest fewer,
 longer passages, or `--split`, which encodes one passage at a time.
 
-The script snaps every clip outward to sentence boundaries (1 s before the
-sentence starts, 1 s after it ends), merges clips that overlap, joins them with
-a 0.5 s crossfade, and adds one chapter per clip titled "Title (from 07:13)",
+The script snaps every clip outward to sentence boundaries (up to 1 s before
+the sentence starts and after it ends; with a transcript from `transcribe`,
+words of the neighbouring sentences in that stretch are silent), merges clips
+that overlap, joins them with a 0.5 s crossfade, and adds one chapter per clip titled "Title (from 07:13)",
 with the time in the original (h:mm:ss from one hour on). A caption track
 names each clip for its first 5 seconds with its start and end in the
 original and its title. The track is marked as forced, so QuickTime shows it

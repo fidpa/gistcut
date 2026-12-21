@@ -40,18 +40,22 @@ import sys
 import tempfile
 import textwrap
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from types import FrameType
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 logger = logging.getLogger("gistcut")
 
 # ===== Constants =====
 CROSSFADE = 0.5  # seconds of crossfade between two clips
-PAD = 1.0  # seconds before the start of a sentence and after its end
+PAD = 1.0  # seconds before the start of a sentence and after its end; with word
+# times as little as CROSSFADE, if the pause between the sentences is shorter
+WORD_TAIL = 0.15  # seconds a word still sounds after its end in the subtitles
+WORD_LEAD = 0.1  # seconds a word may sound before its start in the subtitles
+SOUND_FADE = 0.05  # seconds in which the sound opens and closes at a neighbouring word
 WINDOW = 60.0  # how far to look for a sentence boundary
 MIN_LENGTH = 2.0  # shorter clips are an input error
 MAX_TITLE = 120
@@ -95,19 +99,47 @@ NO_SENTENCE_END = re.compile(
     r"^(z\.b\.|bzw\.|ca\.|dr\.|st\.|e\.g\.|i\.e\.|mr\.|mrs\.|ms\.|vs\.|prof\.)$",
     re.IGNORECASE,
 )
+# These, and single letters ("a. where they"), end a sentence only if the next
+# word does not start in lower case.
+MAYBE_SENTENCE_END = re.compile(r"^(usw\.|usf\.|etc\.|[a-z]\.)$", re.IGNORECASE)
 # A number of one or two digits with a period is an ordinal (German "am 1.
-# August", "am 19. wieder") when a lower-case word or a month follows; before
-# any other word it ends a sentence ("um 11. Ich bin", "with an 8. Nobody").
+# August", "am 19. wieder") when a lower-case word, a month or one of
+# ORDINAL_NOUNS follows; before any other word it ends a sentence ("um 11. Ich
+# bin", "with an 8. Nobody").
 ORDINAL = re.compile(r"^\d{1,2}\.$")
 MONTHS = frozenset(
     "januar jänner februar märz april mai juni juli august september oktober november dezember "
     "january february march may june july october december".split()
+)
+# German nouns that follow an ordinal ("im 19. Jahrhundert", "1. Timotheus"). They
+# start in upper case, like the first word of a sentence, so they are listed.
+ORDINAL_NOUNS = frozenset(
+    "jahrhundert jahrhunderts jahrtausend jahrtausends jahrestag lebensjahr geburtstag "
+    "weltkrieg weltkriegs weltkrieges advent mal platz rang stelle reihe klasse liga runde "
+    "halbzeit staffel folge auflage semester quartal halbjahr stock etage kapitel absatz strophe "
+    "gebot generation mose samuel könige chronik korinther thessalonicher timotheus petrus "
+    "johannes makkabäer".split()
 )
 # Quotes and brackets around a word: straight, curly (U+201C, U+201D, U+201E,
 # U+2019) and guillemets (U+00BB, U+00AB)
 QUOTES = "\"')](['" + "".join(map(chr, (0x201C, 0x201D, 0x201E, 0x2019, 0xBB, 0xAB)))
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 LANGUAGE_PATTERN = re.compile(r"[a-z]{2,3}|auto")  # used with fullmatch
+# MP4 names a language with three letters (ISO 639-2/T), subtitle files mostly
+# with two (ISO 639-1).
+LANGUAGES = dict(
+    pair.split(":")
+    for pair in (
+        "af:afr ar:ara be:bel bg:bul bn:ben bs:bos ca:cat cs:ces cy:cym da:dan de:deu el:ell en:eng "
+        "es:spa et:est eu:eus fa:fas fi:fin fr:fra ga:gle gl:glg he:heb hi:hin hr:hrv hu:hun hy:hye "
+        "id:ind is:isl it:ita ja:jpn ka:kat kk:kaz ko:kor la:lat lt:lit lv:lav mk:mkd mr:mar ms:msa "
+        "mt:mlt nb:nob ne:nep nl:nld nn:nno no:nor pa:pan pl:pol pt:por ro:ron ru:rus sk:slk sl:slv "
+        "sq:sqi sr:srp sv:swe sw:swa ta:tam te:tel th:tha tl:tgl tr:tur uk:ukr ur:urd uz:uzb vi:vie "
+        "zh:zho"
+    ).split()
+)
+LANGUAGE_HEADER = re.compile(r"\AWEBVTT[^\n]*\n(?:[^\n]+\n)*?Language:[ \t]*([A-Za-z]{2,3})\b")
+LANGUAGE_SUFFIX = re.compile(r"\.([a-z]{2,3})(?:-[A-Za-z0-9]+)*$")  # `talk.de`, `talk.en-GB`
 ACCENT_PATTERN = re.compile(r"[0-9a-fA-F]{6}")  # used with fullmatch
 
 Cue = tuple[float, float, str]  # start and end in seconds, text
@@ -127,11 +159,29 @@ class Interrupted(Exception):
 
 @dataclass
 class Clip:
-    """A stretch of the original recording, times in seconds."""
+    """A stretch of the original recording, times in seconds.
+
+    Before `sound_from` and after `sound_to` the clip shows its picture without
+    sound, because a word of the neighbouring sentence is spoken there. None
+    means the sound runs to the edge of the clip.
+    """
 
     start: float
     end: float
     title: str
+    sound_from: float | None = None
+    sound_to: float | None = None
+
+
+@dataclass
+class Edge:
+    """Where a clip begins or ends at a sentence boundary, and its `sound_from` or `sound_to`."""
+
+    at: float
+    sound: float | None = None
+
+
+Edges = tuple[dict[float, Edge], dict[float, Edge]]  # by sentence start, by sentence end
 
 
 # ===== Pure functions =====
@@ -254,9 +304,11 @@ def read_words(text: str) -> list[tuple[float, str]]:
 def ends_sentence(word: str, following: str | None = None) -> bool:
     """True for a word on `.`, `?` or `!`, quotes and brackets aside.
 
-    Abbreviations such as `e.g.` or `z.B.` do not end a sentence. A number of
+    Abbreviations such as `e.g.` or `z.B.` do not end a sentence; `etc.` and
+    single letters do not before a word in lower case. A number of
     one or two digits with a period does not either, if the following word
-    starts in lower case or names a month (`am 1. August`).
+    starts in lower case, names a month (`am 1. August`) or is a German noun
+    that is often counted (`im 19. Jahrhundert`).
 
     Args:
         word: the word to test.
@@ -265,9 +317,14 @@ def ends_sentence(word: str, following: str | None = None) -> bool:
     bare = word.strip(QUOTES)
     if not bare.endswith((".", "?", "!")) or NO_SENTENCE_END.match(bare):
         return False
-    if ORDINAL.match(bare) and following:
-        nxt = following.strip(QUOTES)
-        return not (nxt[:1].islower() or nxt.rstrip(".,;:").lower() in MONTHS)
+    if not following:
+        return True
+    nxt = following.strip(QUOTES)
+    if MAYBE_SENTENCE_END.match(bare):
+        return not nxt[:1].islower()
+    if ORDINAL.match(bare):
+        name = nxt.rstrip(".,;:?!").lower()
+        return not (nxt[:1].islower() or name in MONTHS or name in ORDINAL_NOUNS)
     return True
 
 
@@ -315,19 +372,60 @@ def subtitles_end(text: str, words: list[tuple[float, str]]) -> float:
     return max(last_cue, words[-1][0] + PAD) if words else last_cue
 
 
+def word_edges(text: str) -> Edges:
+    """Clip edges for sentence boundaries between two words with their own times.
+
+    whisper.cpp writes one word per cue, so the pause between two sentences is
+    known. A clip then keeps that pause, at most 1 s of it. A shorter pause than
+    the crossfade would let the crossfade run into the clip's own words, so the
+    clip is at least 0.5 s longer than the sentence, and the sound of the
+    neighbouring word in that stretch is switched off.
+
+    Other subtitles give no edges: cues with several words do not say when a
+    word ends, and neither do rolling captions.
+
+    Args:
+        text: content of a WebVTT or SRT file.
+
+    Returns:
+        (edges by sentence start, edges by sentence end), with the times of
+        `sentence_bounds` as keys.
+    """
+    begins: dict[float, Edge] = {}
+    finishes: dict[float, Edge] = {}
+    if is_rolling(text):
+        return begins, finishes
+    for (first, last, word), (following, _end, nxt) in itertools.pairwise(spoken_items(text)):
+        if any(char.isspace() for char in word + nxt) or not ends_sentence(word, nxt):
+            continue
+        if following <= first:  # two words with one time: no telling them apart
+            continue
+        last = min(last, following)
+        pad = min(PAD, max(CROSSFADE, following - last))
+        begin = following - pad
+        opens = min(last + WORD_TAIL, following - WORD_LEAD)
+        begins[following] = Edge(begin, opens if opens > begin else None)
+        end = last + pad
+        finishes[following] = Edge(end, following if following < end else None)
+    return begins, finishes
+
+
 def snap(
     begin: float,
     finish: float,
     bounds: tuple[list[float], list[float]],
     duration: float,
     title: str = "",
+    edges: Edges | None = None,
 ) -> Clip:
     """Snaps a wished stretch to sentence boundaries.
 
-    The clip starts at the last sentence start at or before `begin`, minus
-    1 s, and ends at the first sentence end at or after `finish`, plus 1 s,
-    kept within [0, duration]. Without a boundary within 60 s the value stays
-    as given.
+    The clip starts at the last sentence start at or before `begin` and ends
+    at the first sentence end at or after `finish`, each moved outward: to the
+    edge in `edges`, or by 1 s if there is none. It is kept within
+    [0, duration]. A `begin` in whole seconds also means a sentence that starts
+    within that second, because the transcript rounds its times down. Without
+    a boundary within 60 s the value stays as given.
 
     Args:
         begin: wished start in seconds.
@@ -335,24 +433,28 @@ def snap(
         bounds: result of `sentence_bounds`.
         duration: length of the recording in seconds.
         title: title of the clip.
+        edges: result of `word_edges`.
 
     Returns:
         The snapped clip.
     """
     starts, ends = bounds
+    begins, finishes = edges or ({}, {})
+    named = [a for a in starts if begin <= a < begin + 1] if begin == int(begin) else []
     before = [a for a in starts if begin - WINDOW <= a <= begin]
-    if before:
-        start = before[-1] - PAD
+    if named or before:
+        a = named[0] if named else before[-1]
+        first = begins.get(a, Edge(a - PAD))
     else:
         logger.warning("No sentence boundary before %s, start left as given", clock(begin))
-        start = begin
+        first = Edge(begin)
     after = [e for e in ends if finish <= e <= finish + WINDOW]
     if after:
-        end = after[0] + PAD
+        last = finishes.get(after[0], Edge(after[0] + PAD))
     else:
         logger.warning("No sentence boundary after %s, end left as given", clock(finish))
-        end = finish
-    return Clip(max(0.0, start), min(duration, end), title)
+        last = Edge(finish)
+    return Clip(max(0.0, first.at), min(duration, last.at), title, first.sound, last.sound)
 
 
 def merge(clips: list[Clip]) -> list[Clip]:
@@ -371,11 +473,12 @@ def merge(clips: list[Clip]) -> list[Clip]:
     for c in sorted(clips, key=lambda x: x.start):
         if result and c.start < result[-1].end:
             last = result[-1]
-            last.end = max(last.end, c.end)
+            if c.end > last.end:
+                last.end, last.sound_to = c.end, c.sound_to
             if c.title and c.title not in last.title.split(" / "):
                 last.title = f"{last.title} / {c.title}"
         else:
-            result.append(Clip(c.start, c.end, c.title))
+            result.append(replace(c))
     for c in result:
         if c.end - c.start < MIN_LENGTH:
             raise InputError(f"The clip from {clock(c.start)} is shorter than 2 s")
@@ -392,12 +495,27 @@ def total(d: list[float], crossfade: float = CROSSFADE) -> float:
     return sum(d) - (len(d) - 1) * crossfade
 
 
+def sound_filter(c: Clip) -> str:
+    """Filters that switch off the sound outside `sound_from` and `sound_to`.
+
+    `afade` is silent before a fade in and after a fade out. Empty if the
+    sound runs to both edges of the clip.
+    """
+    parts = []
+    if c.sound_from is not None and c.sound_from > c.start:
+        parts.append(f"afade=t=in:st={c.sound_from - c.start:.3f}:d={SOUND_FADE}")
+    if c.sound_to is not None and c.start + SOUND_FADE < c.sound_to < c.end:
+        parts.append(f"afade=t=out:st={c.sound_to - c.start - SOUND_FADE:.3f}:d={SOUND_FADE}")
+    return ",".join(parts)
+
+
 def filtergraph(
     d: list[float],
     track: int = 0,
     crossfade: float = CROSSFADE,
     fps: Fraction | None = None,
     video: int = 0,
+    sounds: Sequence[str] = (),
 ) -> str:
     """Builds the filter_complex for N inputs with xfade and acrossfade.
 
@@ -412,6 +530,7 @@ def filtergraph(
         crossfade: length of the crossfade in seconds.
         fps: frame rate of the cut; None keeps the source timing.
         video: index of the picture among the video streams of the input.
+        sounds: result of `sound_filter` for each clip; empty for no filters.
 
     Returns:
         filter_complex with the outputs `[vout]` and `[aout]`.
@@ -423,9 +542,10 @@ def filtergraph(
             f"[{i}:v:{video}]{rate}trim=duration={di:.6f},setpts=PTS-STARTPTS,"
             f"scale=trunc(iw/2)*2:trunc(ih/2)*2,settb=AVTB,format=yuv420p[v{i}]"
         )
+        sound = f"{sounds[i]}," if sounds and sounds[i] else ""
         parts.append(
             f"[{i}:a:{track}]atrim=duration={di:.6f},asetpts=PTS-STARTPTS,"
-            f"aresample=48000[a{i}]"
+            f"{sound}aresample=48000[a{i}]"
         )
     if len(d) == 1:
         parts.append("[v0]null[vout]")
@@ -546,6 +666,30 @@ def caption_srt(clips: list[Clip], d: list[float]) -> str:
 # ===== Subtitles of the cut =====
 
 
+def language_code(value: str) -> str | None:
+    """Three-letter code for `de` or `deu`, None for a language not in LANGUAGES."""
+    value = value.lower()
+    return LANGUAGES.get(value, value if value in LANGUAGES.values() else None)
+
+
+def subtitle_language(text: str, stem: str) -> str | None:
+    """Language of a subtitle file as a three-letter code, None if unknown.
+
+    It comes from the line `Language: de` in the WebVTT header, or from the end
+    of the file name, as in `talk.de.vtt`.
+
+    Args:
+        text: content of the file.
+        stem: file name without `.vtt` or `.srt`.
+    """
+    text = text.replace("\r\n", "\n")
+    for m in (LANGUAGE_HEADER.search(text), LANGUAGE_SUFFIX.search(stem)):
+        code = language_code(m[1]) if m else None
+        if code:
+            return code
+    return None
+
+
 def subtitle_items(text: str) -> list[Cue]:
     """The cues of a subtitle file as (start, end, text), markup removed.
 
@@ -613,14 +757,18 @@ def subtitles_in_cut(
     """Moves the subtitles of each clip to its place in the cut.
 
     A subtitle is kept to the part of its clip that the clip's chapter covers:
-    from the start of the clip to the crossfade into the next one. A remainder
-    shorter than 0.2 s is left out, and a subtitle ends at the latest when the
-    next one starts. Control characters are removed, and the text is escaped
-    like a caption.
+    from the start of the clip to the crossfade into the next one, and to the
+    stretch with sound. A remainder shorter than 0.2 s is left out, and a
+    subtitle ends at the latest when the next one starts. Control characters
+    are removed, and the text is escaped like a caption.
     """
     result: list[Cue] = []
     for c, (first, last) in zip(clips, chapter_times(d, crossfade), strict=True):
         shift = first - c.start
+        if c.sound_from is not None:
+            first = max(first, c.sound_from + shift)
+        if c.sound_to is not None:
+            last = min(last, c.sound_to + shift)
         for start, end, text in items:
             a = round(max(start + shift, first), 3)
             b = round(min(end + shift, last), 3)
@@ -1630,12 +1778,15 @@ def render(
     subtitles: list[Cue] | None = None,
     name: str = "out.mp4",
     chapters: bool = True,
+    language: str | None = None,
 ) -> Path:
     """Cuts the clips in one ffmpeg run into `<folder>/<name>`.
 
     With `chapters`, every clip becomes a chapter; without, the file is one
     clip and carries its chapter title as its title. `subtitles` are the cues
     of a second, not forced subtitle track, which follows the caption track.
+    `language` is their three-letter code; the caption track gets none, because
+    the titles may be in another language than the recording.
 
     The subtitle tracks get the time base 1/1000, because ffmpeg otherwise
     moves a cue that follows the previous one after more than about
@@ -1669,6 +1820,8 @@ def render(
         inputs += 1
     if tracks:
         marks += ["-c:s", "mov_text", "-time_base:s", "1:1000"]
+    if subtitles and language:
+        marks += [f"-metadata:s:s:{len(tracks) - 1}", f"language={language}"]
     command += [
         "-filter_complex",
         filtergraph(
@@ -1676,6 +1829,7 @@ def render(
             track,
             fps=source.fps if source else None,
             video=source.video_index if source else 0,
+            sounds=[sound_filter(c) for c in clips],
         ),
         "-map", "[vout]", "-map", "[aout]", *marks,
         "-c:v", "libx264", "-crf", "22", "-preset", "veryfast",
@@ -1844,6 +1998,12 @@ def run_transcribe(args: argparse.Namespace) -> int:
         result = folder / "audio.vtt"
         if not result.is_file() or not read_words(read_subtitles(result)):
             raise RunError("whisper-cli wrote no words")
+        if args.language != "auto":
+            # the header line that `cut` reads the language from
+            content = read_subtitles(result)
+            if content.startswith("WEBVTT\n"):
+                content = content.replace("\n", f"\nLanguage: {args.language}\n", 1)
+                result.write_text(content, encoding="utf-8")
         place(result, out)
     words = read_words(read_subtitles(out))
     print(out)
@@ -1962,6 +2122,12 @@ def run_cut(args: argparse.Namespace) -> int:
     if not label or len(label) > 20 or CONTROL.search(label):
         raise InputError("--from-label must be a short word without control characters")
     text = read_subtitles(subs)
+    if args.language is None:
+        language = subtitle_language(text, subs.stem)
+    else:
+        language = language_code(args.language)
+        if language is None:
+            raise InputError("--language must be a language code such as en or de")
     words = read_words(text)
     if not words:
         raise InputError(f"{subs.name} contains no words")
@@ -1970,7 +2136,8 @@ def run_cut(args: argparse.Namespace) -> int:
     for begin, _finish, title in wished:
         if begin >= subs_end:
             raise InputError(f"{title}: starts after the last subtitle at {clock(subs_end)}")
-    clips = merge([snap(b, f, bounds, subs_end, t) for b, f, t in wished])
+    edges = word_edges(text)
+    clips = merge([snap(b, f, bounds, subs_end, t, edges) for b, f, t in wished])
     if args.split:
         for p in split_paths(out, len(clips)):
             output_path(str(p), ".mp4", args.force, tuple(inputs))
@@ -2015,7 +2182,7 @@ def run_cut(args: argparse.Namespace) -> int:
             subtitle_list = stack(caption_list, spoken) if spoken else []
             result = render(
                 ffmpeg, video, part, pd, args.audio_track, Path(tmp), label, source,
-                captions, subtitle_list, f"out-{i}.mp4", not args.split,
+                captions, subtitle_list, f"out-{i}.mp4", not args.split, language,
             )
             verify(
                 ffprobe, result, total(pd), 0 if args.split else len(pd),
@@ -2393,6 +2560,12 @@ def parser() -> argparse.ArgumentParser:
         "--no-subtitles",
         action="store_true",
         help="leave out the subtitle track with what is said in the cut",
+    )
+    c.add_argument(
+        "--language",
+        metavar="LANG",
+        help="language of the subtitles, such as en or de (default: as named in the "
+        "subtitle file or its name)",
     )
     c.add_argument("--dry-run", action="store_true", help="snap and list the chapters only")
     c.add_argument("--force", action="store_true", help="replace an existing output file")

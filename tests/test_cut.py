@@ -291,6 +291,92 @@ def test_subtitles_without_captions(media, tmp_path):
     )
 
 
+def _language(path: Path, stream: int) -> str | None:
+    done = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", str(stream),
+         "-show_entries", "stream_tags=language", "-of", "json", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(done.stdout)["streams"][0].get("tags", {}).get("language")
+
+
+def test_subtitle_track_has_a_language(media, tmp_path):
+    video, subs = media
+    named = tmp_path / "talk.de.vtt"
+    shutil.copy(subs, named)
+    out = tmp_path / "cut.mp4"
+    clip = ("--clip", "4.5", "7", "A", "--force")
+    for source, extra, expected in (
+        (named, (), "deu"),
+        (named, ("--language", "fr"), "fra"),
+        (subs, (), "und"),
+    ):
+        assert _cut(video, source, out, *clip, *extra) == 0
+        captions, subtitles = _caption_streams(out)
+        assert _language(out, subtitles) == expected
+        assert _language(out, captions) == "und"  # the titles may be in another language
+    assert _cut(video, subs, out, *clip, "--language", "german") == 2
+
+
+def _volume(path: Path, start: float, seconds: float) -> float:
+    part = path.with_name("part.wav")
+    _ffmpeg("-y", "-i", str(path), "-ss", str(start), "-t", str(seconds), "-vn", str(part))
+    return _mean_volume(part)
+
+
+def test_neighbouring_words_are_silent(media, tmp_path):
+    """The tone never stops, so what is silent was switched off by the cut."""
+    video, _subs = media
+    subs = tmp_path / "words.vtt"
+    words = "One two. Three four. Five six. Seven eight. Nine ten."
+    subs.write_text(
+        "WEBVTT\n\n" + "\n".join(
+            f"00:00:{i * 2:02d}.000 --> 00:00:{i * 2 + 2:02d}.000\n {w}\n"
+            for i, w in enumerate(words.split())
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "cut.mp4"
+    clips = ("--clip", "4.5", "7", "A", "--clip", "13", "15", "B")
+    assert _cut(video, subs, out, *clips, "--audio-track", "1", "--no-captions") == 0
+    # A: 4..8 s, picture 3.5..8.5 s; B: 12..16 s, picture 11.5..16.5 s
+    assert float(_probe(out)["format"]["duration"]) == pytest.approx(5 + 5 - 0.5, abs=0.15)
+    assert _volume(out, 0.0, 0.3) < -60  # "two."
+    assert _volume(out, 0.5, 0.2) > -30  # the first word at full level
+    assert _volume(out, 4.2, 0.2) > -30  # the last word of A, up to the crossfade
+    assert _volume(out, 4.6, 0.2) < -60  # "Five" and "six." under the crossfade
+    assert _volume(out, 5.05, 0.2) > -30  # the first word of B
+    assert _volume(out, 9.1, 0.3) < -60  # "Nine"
+    [stream] = _caption_streams(out)
+    assert _caption_text(out, stream) == "Three four.Seven eight."
+
+
+def test_transcribe_names_the_language(media, tmp_path, monkeypatch):
+    """A stand-in for whisper-cli writes the file that the real one would."""
+    video, _subs = media
+    whisper = tmp_path / "whisper-cli"
+    whisper.write_text(
+        "#!/bin/sh\n"
+        'while [ $# -gt 0 ]; do [ "$1" = "-of" ] && out="$2"; shift; done\n'
+        "printf 'WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\n Hello.\\n' > \"$out.vtt\"\n",
+        encoding="utf-8",
+    )
+    whisper.chmod(0o755)
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"")
+    monkeypatch.setenv("GISTCUT_WHISPER_CLI", str(whisper))
+    out = tmp_path / "talk.vtt"
+    call = ["transcribe", str(video), "--model", str(model), "--out", str(out), "--force"]
+    assert g.main([*call, "--language", "de"]) == 0
+    text = out.read_text(encoding="utf-8")
+    assert text.startswith("WEBVTT\nLanguage: de\n\n00:00:01.000")
+    assert g.read_words(text) == [(1.0, "Hello.")]
+    assert g.main([*call, "--language", "auto"]) == 0
+    assert "Language" not in out.read_text(encoding="utf-8")
+
+
 def test_split_writes_one_file_per_clip(media, tmp_path, capsys):
     video, subs = media
     out = tmp_path / "cut.mp4"
