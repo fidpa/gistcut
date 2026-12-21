@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- **`short` cuts a portrait clip for social media.** The clips start and end
+  at the given times, without snapping, and keep the given order, so the
+  short can open with its strongest line. They are joined with hard cuts and
+  put into a 1080x1920 frame: `--region` takes parts of the picture, such as
+  the tiles of a video call, and stacks them. What is said is burned into the
+  picture in pieces of up to 26 characters, on the seam between two regions
+  or below a single one, out of the bottom third where the platforms put
+  their own buttons. `--title`, `--tagline`, `--accent` and `--label` add a
+  line above the picture and names on the regions. The sound is normalized
+  to -14 LUFS. `--preview` writes one picture of the layout first. Needs an
+  ffmpeg with libass; on macOS that is `ffmpeg-full`
+- **`frame` saves one picture of a video** and prints where its content
+  lies, as pixel rows and columns, to choose the regions of a short
+- **`transcript --sentences` lists every sentence with its exact start and
+  end**, and where each part after a comma begins, to pick the times of a
+  short
+- **`GISTCUT_FFMPEG`, `GISTCUT_FFPROBE` and `GISTCUT_WHISPER_CLI`** choose
+  these programs instead of the ones on `PATH`
+- **The skill makes shorts.** It picks passages within a length, opening with
+  the strongest line, looks at a picture of the video to choose the regions,
+  and shows a preview before it cuts. The passages go into the summary as a
+  `gistcut-short` block, which `cut` does not read
+
 ## [0.3.0] - 2026-12-21
 
 ### Added
@@ -104,6 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generated video, Ruff, `claude plugin validate --strict`, and one version
   in `plugin.json`, the script and this file
 
+[0.4.0]: https://github.com/fidpa/gistcut/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/fidpa/gistcut/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/fidpa/gistcut/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/fidpa/gistcut/compare/v0.1.0...v0.2.0

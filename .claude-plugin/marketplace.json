@@ -9,7 +9,7 @@
     {
       "name": "gistcut",
       "source": "./",
-      "description": "Summarize long local recordings, then cut the highlights you pick into one MP4 with crossfades, chapters and captions."
+      "description": "Summarize long local recordings, then cut the highlights you pick into one MP4 with crossfades, chapters and captions, or into a portrait short with burned-in subtitles."
     }
   ]
 }

@@ -1,6 +1,6 @@
 ---
 name: gistcut
-description: Summarize a long local recording (talk, meeting, lecture, podcast) from its subtitles or a whisper.cpp transcript, with timestamps as evidence, then cut the highlights the user picks from a video into one MP4 with crossfades and chapters. Use when the user points at a video, audio or subtitle file and wants the gist, a summary, the best parts, or a highlight cut.
+description: Summarize a long local recording (talk, meeting, lecture, podcast, sermon) from its subtitles or a whisper.cpp transcript, with timestamps as evidence, then cut the highlights the user picks from a video into one MP4 with crossfades and chapters, or into a portrait short for social media with burned-in subtitles. Use when the user points at a video, audio or subtitle file and wants the gist, a summary, the best parts, a highlight cut, or a short, reel or clip for social media.
 argument-hint: "<video, audio or subtitle file> [focus or question]"
 allowed-tools: Bash(python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" *) Read
 ---
@@ -15,14 +15,21 @@ question.
 The script is `${CLAUDE_SKILL_DIR}/scripts/gistcut.py`. Call it exactly as
 `python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" <subcommand> ...`, one call per
 command, without pipes, `>` or `&&`; Claude Code asks for permission for those.
-It needs Python 3.10 or newer; `inspect`, `transcribe` and `cut` also need
-ffmpeg and ffprobe, `transcribe` needs whisper.cpp (`whisper-cli`).
+It needs Python 3.10 or newer; `inspect`, `transcribe`, `cut`, `frame` and
+`short` also need ffmpeg and ffprobe, `transcribe` needs whisper.cpp
+(`whisper-cli`), and `short` an ffmpeg built with libass.
+
+If the user asks for a short (a reel, a clip for social media, "60 seconds
+that make people want to watch it"), follow steps 1 to 4, then step 10
+instead of steps 5 to 9. A summary is not needed for a short unless the user
+wants one too.
 
 Quote every file path in double quotes. If a file path contains `"`, `$`, a
 backtick or `\`, ask the user to rename the file, because the shell would
 change these characters. Clip titles do not go on the command line but into
 the summary file (step 8), so they may contain any character except a line
-break.
+break. The title, tagline and labels of a short (step 10) do go on the command
+line, in double quotes; leave `"`, `$`, backticks and `\` out of them.
 
 This skill does not download anything. If the user gives a URL, say that gistcut
 works on files they already have, and stop.
@@ -223,3 +230,85 @@ have not been tested, which is why the "in cut" column exists.
 If the user mentions that the recording is under a license such as Creative
 Commons, remind them that sharing the cut usually requires credit and a note
 that it was edited.
+
+## 10. A short
+
+A short starts where a clip starts, so it needs exact times, not the minute
+lines of step 3. Write the list of sentences:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" transcript "<subtitles>" --sentences --save
+```
+
+Each line reads `[01:16] 76.46-104.60 I think, @77.44 that ...`: the start
+and end of the sentence in seconds, and `@` with the start of each part after
+a comma. Read the file completely, like the transcript in step 4.
+
+**Pick the passages.** Together they stay within the length the user names,
+60 seconds if they name none. The first passage carries the strongest line
+and makes sense without anything before it, because viewers decide in the
+first seconds whether to keep watching. Each passage is a complete thought.
+The order is free; the short keeps the order you write. Prefer two to five
+passages. Start a passage at a sentence start or an `@` mark, 0.1 s before
+it; end it 0.15 s after the end of a sentence or part, but before the next
+word starts. Misheard words end up in the picture: name any you notice.
+
+**Look at the picture.** For a time inside the first passage:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" frame "<video>" --at <seconds>
+```
+
+It prints the path of a picture in the cache folder, the size of the video
+and where its content lies (rows and columns in pixels). Read the picture
+and choose the regions, each as `--region X Y W H` in pixels of the video:
+
+- **One person in a full picture**: one region in portrait shape around them,
+  the full height and 9/16 of it as width (608 for 1080), centred on the
+  person.
+- **A video call with tiles**: one region per person, from the content rows;
+  two tiles side by side form one column band, so split it where the picture
+  shows the border, and stay 2 pixels inside every edge. The person who says
+  most goes first.
+- **Slides or a shared screen**: the whole picture (no `--region`), or the part
+  with the text.
+
+If the picture changes between passages (camera, then shared screen), look
+at a frame of every passage, and keep to passages that share one layout; say
+so when you leave a good line out for that reason.
+
+**Labels and title.** A label names the person in a region; use names only as
+the recording or the user gives them, never guessed. `--title` is one short
+line above the picture, at most 60 characters; suggest one from what is
+said. `--tagline` (the event, the organisation) and `--accent` (its colour as
+six hex digits) only if the user gives them.
+
+Write the passages into `<stem>.gist.md`, in a section **Short** with a table
+(from, to, the words, length) and below it a code block marked
+`gistcut-short`, one passage per line as start, end and title, times in
+seconds with two decimals. `cut` does not read this block, and `short` reads
+only this one. Then check the layout:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" short "<video>" --subs "<subtitles>" --clips "<folder of the video>/<stem>.gist.md" --out "<folder of the video>/<stem>-short.mp4" --audio-track <n> --region <x> <y> <w> <h> --label "<name>" --title "<title>" --preview
+```
+
+It prints the path of a picture of the portrait frame with title, labels and
+the first subtitle. Read it: no face cut off, every label on the right
+person, the subtitle readable. Show the user the table and the picture, and
+ask with `AskUserQuestion` whether to cut it ("Cut it (Recommended)", "Change
+the passages", "Change the layout"). Then run the same call without
+`--preview`, with `run_in_background`; it takes seconds. If the output file
+exists, the script stops with exit 2; ask before adding `--force`.
+
+Exit 2 with "no subtitles filter" means the ffmpeg lacks libass. Pass on the
+hint from the message: on macOS `brew install ffmpeg-full`, and
+`GISTCUT_FFMPEG=/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg` set where Claude
+Code starts, for instance under `env` in its settings; then a new session.
+Stop there.
+
+The script prints one line per passage
+(`in short from 24.0 s | original 152.35-160.60 | Title`). Add a line below
+the table: `Short: <file name> (<date>, <N> passages, <duration>)`. In the
+chat, give the path and the length. Before the short goes online, the people
+in it should agree to it; mention that once.

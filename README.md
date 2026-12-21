@@ -16,6 +16,10 @@ are joined with a short crossfade, and each becomes a chapter that names its
 time in the original. For the first seconds of each clip, a caption shows the
 same, and a subtitle track you can switch on carries what is said.
 
+For social media it cuts a short as well: a few passages at their exact
+times, in the order you choose, in portrait format with the spoken text
+burned into the picture.
+
 ```
 in cut from 00:00 | original from 07:13 | The floor plan with the wrong square metres
 in cut from 03:29 | original from 26:43 | How JBIG2 swaps characters
@@ -53,6 +57,12 @@ Requirements:
   `ggml-large-v3-turbo.bin` from the
   [whisper.cpp models](https://huggingface.co/ggerganov/whisper.cpp/tree/main).
   Point `GISTCUT_WHISPER_MODEL` at the file, or pass `--model`.
+- For shorts only: an `ffmpeg` built with libass, which draws the subtitles
+  into the picture. The `ffmpeg` of Debian, Ubuntu and Fedora has it; the one
+  from Homebrew does not. On macOS, `brew install ffmpeg-full` installs one
+  next to it without replacing it; point `GISTCUT_FFMPEG` at
+  `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`. `GISTCUT_FFPROBE` and
+  `GISTCUT_WHISPER_CLI` choose the other programs the same way.
 
 ## Use
 
@@ -82,6 +92,18 @@ If another plugin already uses the name, the skill is `/gistcut:gistcut`.
 Claude writes the summary and the chapter titles in the language you write in,
 whatever the language of the recording. An audio file gets a summary and no
 cut.
+
+For a short, ask for one, with a length if 60 seconds is not what you want:
+
+```
+/gistcut ~/Videos/talk.mp4 a 60-second short that makes people want to watch the talk
+```
+
+Claude lists the sentences with their exact times, picks passages that open
+with the strongest line, and looks at a picture of the video to choose what
+goes into the portrait frame: the speaker, both tiles of a video call, or the
+whole picture. It shows you the passages and a preview picture of the layout
+before the short is cut into `talk-short.mp4`.
 
 ## Example
 
@@ -131,7 +153,8 @@ options:
 ```
 
 ```
-usage: gistcut.py transcript [-h] [--block SECONDS] [--save] subs
+usage: gistcut.py transcript [-h] [--block SECONDS] [--save] [--sentences]
+                             subs
 
 positional arguments:
   subs             subtitles, .vtt or .srt
@@ -140,6 +163,8 @@ options:
   -h, --help       show this help message and exit
   --block SECONDS  seconds per line (default 60)
   --save           write to the cache folder and print the path
+  --sentences      one line per sentence with its start and end in seconds
+                   instead, for a short
 ```
 
 ```
@@ -190,7 +215,8 @@ options:
 
 Exit codes: 0 success, 1 the run failed (nothing is written), 2 invalid input
 or a missing program, 130 interrupted. The model file for `--model` ends in
-`.bin`; a clip shorter than 2 seconds after snapping is invalid input.
+`.bin`; a clip shorter than 2 seconds after snapping is invalid input, in a
+short one shorter than 0.5 seconds.
 
 `cut` needs at least one clip, from `--clip`, `--clips` or both. A clips file
 has one clip per line: two times and the rest of the line as the title,
@@ -207,6 +233,74 @@ the summary:
 ````
 
 Edit the block and run `cut` again to change a cut.
+
+```
+usage: gistcut.py frame [-h] --at TIME video
+
+positional arguments:
+  video       video file
+
+options:
+  -h, --help  show this help message and exit
+  --at TIME   time as seconds or h:mm:ss
+```
+
+```
+usage: gistcut.py short [-h] --subs FILE [--clip FROM TO TITLE] [--clips FILE]
+                        --out FILE [--region X Y W H] [--label TEXT]
+                        [--title TEXT] [--tagline TEXT] [--accent RRGGBB]
+                        [--audio-track N] [--preview] [--dry-run] [--force]
+                        video
+
+positional arguments:
+  video                 video file
+
+options:
+  -h, --help            show this help message and exit
+  --subs FILE           subtitles of the video, .vtt or .srt
+  --clip FROM TO TITLE  times as seconds or h:mm:ss, and a title; repeatable;
+                        the short keeps this order
+  --clips FILE          clips from a file, one per line as FROM TO TITLE; in a
+                        .md file only the lines in gistcut-short code blocks
+  --out FILE            output .mp4
+  --region X Y W H      part of the picture in pixels; repeatable, stacked top
+                        to bottom (default: the whole picture)
+  --label TEXT          name shown on a region, one per --region
+  --title TEXT          line above the picture
+  --tagline TEXT        smaller line below the title
+  --accent RRGGBB       colour of the tagline (default CCCCCC)
+  --audio-track N       audio stream, from 0 (default 0)
+  --preview             write one picture of the layout to the cache folder
+                        instead, and print its path
+  --dry-run             list the clips only
+  --force               replace an existing output file
+```
+
+A short starts where a clip starts, so the times have to be exact.
+`transcript --sentences` lists every sentence with its start and end, and marks
+where each part after a comma begins:
+
+```
+[01:16] 76.46-104.60 I think, @77.44 that most of us agree, @80.76 the aim is not ...
+```
+
+`frame` saves one picture of the video to the cache folder and prints where its
+content lies, for instance the tiles of a video call between black bars:
+
+```
+picture: 1920x1080
+content rows: 263-816
+content columns in rows 263-816: 0-1920
+```
+
+Two tiles side by side are one column band; split it where the picture shows
+the border. A short of both tiles, with a name on each:
+
+```
+gistcut.py short call.mp4 --subs call.vtt --clips call.gist.md --out call-short.mp4 \
+  --region 962 266 956 546 --region 2 266 956 546 \
+  --label "First speaker" --label "Second speaker" --title "The title"
+```
 
 ## How a cut is made
 
@@ -255,6 +349,36 @@ Edit the block and run `cut` again to change a cut.
   not written. What the script writes where is listed in
   [SECURITY.md](SECURITY.md).
 
+## How a short is made
+
+- **Exact times, your order.** Clips start and end where you say, without
+  snapping and without merging, and follow each other in the order given,
+  so the short can open with its strongest line. They are joined with hard
+  cuts; the sound fades in and out over 0.04 seconds at each cut, so it does
+  not click.
+- **Portrait frame.** 1080x1920. Each `--region` is scaled to the full width
+  and stacked below the one before; without `--region` the whole picture is
+  used. With a title, the stack starts below it at y 420;
+  a stack too tall for that is centred, with the title on the picture, and a
+  stack taller than the frame is scaled down.
+- **Burned-in subtitles.** What is said appears in pieces of up to 26
+  characters, broken after a sentence, after a comma, and before a pause of
+  more than 1 second, in white with a black outline. With two or more regions
+  they sit on the seam between the first two, where they cover no face; with
+  one region below the picture, at most at two thirds of the height, because
+  the platforms lay their own buttons and text over the bottom. Every clip's
+  first piece starts with a capital letter. Title, tagline and labels are
+  drawn by libass as well; text that would be markup there, such as `{`, is
+  shown as written.
+- **Sound.** Normalized to -14 LUFS, the level most platforms play speech at,
+  AAC at 160 kbit/s. H.264 at CRF 20.
+- **Checked before it is placed.** ffprobe has to find one H.264 picture of
+  1080x1920 and one audio stream, both of the planned length. Otherwise the
+  run ends with exit code 1 and the output file is not written.
+- **A preview first.** `--preview` writes one picture of the layout, with
+  title, labels and the first subtitle, to the cache folder, so the regions
+  can be checked before the short is cut.
+
 ## What gistcut is not
 
 - **Not a downloader.** It works on files you already have. Where a recording
@@ -262,8 +386,11 @@ Edit the block and run `cut` again to change a cut.
 - **Not tested on Windows.** CI runs on Ubuntu and macOS.
 - **Not a video editor.** It cuts, crossfades, adds chapters, captions and
   subtitles and re-encodes with the settings above, keeping one audio track.
-  Nothing is drawn into the picture; captions and subtitles are separate
-  tracks.
+  In a cut nothing is drawn into the picture; captions and subtitles are
+  separate tracks. A short is the one place where text goes into the
+  picture, in a fixed layout: regions stacked, title, labels and subtitles.
+  There are no fonts or templates to choose, no music, no zoom or tracking of
+  a face.
 
 Known limits:
 
@@ -292,6 +419,12 @@ Known limits:
 - In AVFoundation the subtitle track is off by default; switched on, it
   replaces the caption track, which is why it repeats the captions. Both
   tracks have no language tag, so menus list them as an unknown language.
+- Shorts use the font Arial. Where it is missing, as on most Linux systems,
+  libass takes the closest font it finds. A short has not been uploaded to a
+  platform in testing; the subtitles stay out of the bottom third,
+  where the platforms put their own buttons and text.
+- The subtitles of a short are only as good as the transcript: a misheard
+  word is burned into the picture. Read the sentence list before you pick.
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 

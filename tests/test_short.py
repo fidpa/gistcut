@@ -1,0 +1,245 @@
+"""End-to-end tests for `gistcut.py frame` and `gistcut.py short` with ffmpeg.
+
+The test video imitates a video call: two tiles of 640x360 side by side in
+the middle of a 1280x720 picture, black above and below, with a tone as
+sound. Its subtitles have one word per cue, as whisper.cpp writes them.
+
+`short` draws text with libass. The ffmpeg of Homebrew is built without it,
+so the tests that render a short skip themselves there unless
+GISTCUT_FFMPEG points at an ffmpeg that has it (ffmpeg-full); the ffmpeg of
+Ubuntu has it, so CI runs them on Ubuntu. The test for the missing filter
+uses a stand-in ffmpeg and runs everywhere.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "gistcut" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import gistcut as g  # noqa: E402
+
+FFMPEG = os.environ.get("GISTCUT_FFMPEG") or shutil.which("ffmpeg")
+HAS_FFMPEG = bool(FFMPEG and shutil.which("ffprobe"))
+
+
+def _has_libass() -> bool:
+    if not HAS_FFMPEG:
+        return False
+    done = subprocess.run([FFMPEG, "-hide_banner", "-filters"], capture_output=True, text=True)
+    return " subtitles " in done.stdout
+
+
+needs_ffmpeg = pytest.mark.skipif(not HAS_FFMPEG, reason="needs ffmpeg and ffprobe")
+needs_libass = pytest.mark.skipif(
+    not _has_libass(), reason="needs an ffmpeg with libass (set GISTCUT_FFMPEG)"
+)
+
+WORDS = (
+    "Hello there, this is the first part. Here comes a second sentence, "
+    "and it goes on for a while. The end is near now. Thank you all."
+).split()
+
+
+@pytest.fixture(autouse=True)
+def cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "cache_dir", lambda: tmp_path / "cache")
+
+
+def _vtt(folder: Path) -> Path:
+    cues = []
+    for i, word in enumerate(WORDS):
+        start = 0.5 + i * 0.5
+        cues.append(f"00:00:{start:06.3f} --> 00:00:{start + 0.4:06.3f}\n{word}\n")
+    subs = folder / "call.vtt"
+    subs.write_text("WEBVTT\n\n" + "\n".join(cues), encoding="utf-8")
+    return subs
+
+
+@pytest.fixture(scope="module")
+def call(tmp_path_factory) -> tuple[Path, Path]:
+    if not HAS_FFMPEG:
+        pytest.skip("needs ffmpeg and ffprobe")
+    folder = tmp_path_factory.mktemp("call")
+    video = folder / "call.mp4"
+    subprocess.run(
+        [
+            FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=12",
+            "-f", "lavfi", "-i", "smptebars=size=640x360:rate=25:duration=12",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+            "-filter_complex", "[0:v][1:v]hstack,pad=1280:720:0:180:black[v]",
+            "-map", "[v]", "-map", "2:a",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", "12",
+            str(video),
+        ],
+        check=True,
+    )
+    return video, _vtt(folder)
+
+
+def _probe(path: Path) -> list[dict]:
+    done = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries",
+            "stream=codec_type,codec_name,width,height,duration", "-of", "json", str(path),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    return json.loads(done.stdout)["streams"]
+
+
+def _gray(png: Path, width: int, height: int) -> bytes:
+    done = subprocess.run(
+        [
+            FFMPEG, "-nostdin", "-loglevel", "error", "-i", str(png),
+            "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        ],
+        check=True, capture_output=True,
+    )
+    assert len(done.stdout) == width * height
+    return done.stdout
+
+
+TILES = ["--region", "640", "180", "640", "360", "--region", "0", "180", "640", "360"]
+
+
+@needs_ffmpeg
+def test_frame_finds_the_tiles(call, capsys, monkeypatch):
+    monkeypatch.setenv("GISTCUT_FFMPEG", FFMPEG)
+    video, _subs = call
+    assert g.main(["frame", str(video), "--at", "3"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert Path(out[0]).is_file() and out[0].endswith("call-3s.png")
+    assert out[1] == "picture: 1280x720"
+    assert out[2] == "content rows: 180-540"
+    assert out[3] == "content columns in rows 180-540: 0-1280"
+
+
+@needs_ffmpeg
+def test_frame_after_the_end(call, capsys):
+    video, _subs = call
+    assert g.main(["frame", str(video), "--at", "30"]) == 2
+
+
+@needs_libass
+def test_short_is_portrait_in_the_given_order(call, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("GISTCUT_FFMPEG", FFMPEG)
+    video, subs = call
+    out = tmp_path / "short.mp4"
+    code = g.main([
+        "short", str(video), "--subs", str(subs), "--out", str(out),
+        "--clip", "6.5", "9", "Second", "--clip", "0.5", "3.5", "First",
+        *TILES, "--label", "Right", "--label", "Left",
+        "--title", "A title", "--tagline", "A tagline", "--accent", "cf733c",
+    ])
+    assert code == 0
+    streams = _probe(out)
+    picture = next(s for s in streams if s["codec_type"] == "video")
+    sound = next(s for s in streams if s["codec_type"] == "audio")
+    assert (picture["width"], picture["height"], picture["codec_name"]) == (1080, 1920, "h264")
+    assert abs(float(picture["duration"]) - 5.5) < 0.2
+    assert abs(float(sound["duration"]) - 5.5) < 0.2
+    lines = capsys.readouterr().out.splitlines()
+    assert "in short from 0.0 s | original 6.50-9.00 | Second" in lines
+    assert "in short from 2.5 s | original 0.50-3.50 | First" in lines
+
+
+@needs_libass
+def test_preview_draws_title_labels_and_subtitle(call, capsys, monkeypatch):
+    monkeypatch.setenv("GISTCUT_FFMPEG", FFMPEG)
+    video, subs = call
+    out = video.parent / "never-written.mp4"
+    code = g.main([
+        "short", str(video), "--subs", str(subs), "--out", str(out),
+        "--clip", "0.5", "3.5", "First", *TILES, "--title", "TITLE TITLE TITLE", "--preview",
+    ])
+    assert code == 0
+    png = Path(capsys.readouterr().out.strip())
+    assert png.name == "never-written-preview.png" and not out.exists()
+    gray = _gray(png, 1080, 1920)
+
+    def bright(y0: int, y1: int, x0: int = 0, x1: int = 1080) -> int:
+        return sum(1 for y in range(y0, y1) for x in range(x0, x1, 2) if gray[y * 1080 + x] > 200)
+
+    assert bright(220, 280) > 500  # the title, white on the dark background
+    assert bright(0, 150) == 0  # nothing above it
+    layout = g.short_layout([g.Region(640, 180, 640, 360)] * 2, True)
+    seam = layout.caption_y
+    assert seam == 420 + 608
+    assert bright(seam - 30, seam + 30, 100, 980) > 300  # "Hello there," on the seam
+
+
+@needs_libass
+def test_short_rejects_a_region_outside_the_picture(call, tmp_path, monkeypatch):
+    monkeypatch.setenv("GISTCUT_FFMPEG", FFMPEG)
+    video, subs = call
+    code = g.main([
+        "short", str(video), "--subs", str(subs), "--out", str(tmp_path / "s.mp4"),
+        "--clip", "0.5", "3.5", "First", "--region", "700", "180", "640", "360",
+    ])
+    assert code == 2
+    assert not (tmp_path / "s.mp4").exists()
+
+
+def test_short_needs_libass(tmp_path, monkeypatch, caplog):
+    if not shutil.which("ffprobe"):
+        pytest.skip("needs ffprobe")
+    fake = tmp_path / "ffmpeg"
+    fake.write_text("#!/bin/sh\necho ' ... scale V->V Scale the input video size.'\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("GISTCUT_FFMPEG", str(fake))
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"not read before the check")
+    subs = _vtt(tmp_path)
+    code = g.main([
+        "short", str(video), "--subs", str(subs), "--out", str(tmp_path / "s.mp4"),
+        "--clip", "0.5", "3.5", "First",
+    ])
+    assert code == 2
+    assert "libass" in caplog.text and "ffmpeg-full" in caplog.text
+
+
+def test_short_dry_run_lists_the_clips_from_the_summary(tmp_path, capsys):
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x")
+    subs = _vtt(tmp_path)
+    summary = tmp_path / "v.gist.md"
+    summary.write_text(
+        "```gistcut\n0 9 For the cut only\n```\n\n```gistcut-short\n4 5.5 Hook\n0.5 2 Start\n```\n",
+        encoding="utf-8",
+    )
+    code = g.main([
+        "short", str(video), "--subs", str(subs), "--out", str(tmp_path / "s.mp4"),
+        "--clips", str(summary), "--dry-run",
+    ])
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "in short from 0.0 s | original 4.00-5.50 | Hook",
+        "in short from 1.5 s | original 0.50-2.00 | Start",
+        "Total 3.0 s, 2 clips (dry run)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--clip", "1", "1.2", "Short"], "shorter than 0.5 s"),
+        (["--clip", "1", "3", "A", "--accent", "orange"], "--accent"),
+        (["--clip", "1", "3", "A", "--title", "x" * 61], "--title"),
+        (["--clip", "1", "3", "A", "--label", "a", "--label", "b"], "one label per --region"),
+    ],
+)
+def test_short_input_errors(tmp_path, caplog, extra, message):
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x")
+    subs = _vtt(tmp_path)
+    code = g.main(["short", str(video), "--subs", str(subs), "--out", str(tmp_path / "s.mp4"), *extra, "--dry-run"])
+    assert code == 2
+    assert message in caplog.text

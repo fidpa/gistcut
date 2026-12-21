@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Condense subtitles, transcribe with whisper.cpp, and cut highlights into one MP4.
 
-Three subcommands, used by the gistcut skill for Claude Code and usable on their own:
+Subcommands, used by the gistcut skill for Claude Code and usable on their own:
 
-    transcript SUBS    one line per block of seconds, to read a long recording whole
+    inspect MEDIA      picture, audio streams and subtitle files of a recording
+    transcript SUBS    one line per block of seconds, to read a long recording whole;
+                       or one line per sentence with exact times
     transcribe MEDIA   word-level WebVTT from whisper.cpp, for recordings without subtitles
     cut VIDEO          clips snapped to sentence boundaries, joined with crossfades,
                        one chapter and one caption per clip, and the subtitles of
                        the cut; or one file per clip with --split
+    frame VIDEO        one picture of the recording, and where its content lies
+    short VIDEO        clips cut at the exact times, in portrait format, with
+                       burned-in subtitles
 
-Only the standard library is used. ffmpeg and ffprobe are needed for `cut` and
-`transcribe`, whisper-cli (whisper.cpp) only for `transcribe`.
+Only the standard library is used. ffmpeg and ffprobe are needed for `cut`,
+`frame`, `short` and `transcribe`, whisper-cli (whisper.cpp) only for
+`transcribe`. `short` needs an ffmpeg built with libass.
 
 Exit codes: 0 success, 1 the run failed, 2 invalid input or a missing program,
 130 interrupted.
@@ -39,7 +45,7 @@ from fractions import Fraction
 from pathlib import Path
 from types import FrameType
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 logger = logging.getLogger("gistcut")
 
@@ -62,6 +68,18 @@ CAPTION_FLAGS = 0xC0000000
 TIMEOUT_PROBE = 120
 TIMEOUT_CUT = 7200
 TIMEOUT_TRANSCRIBE = 6 * 3600
+# Shorts: a portrait frame for phones, cut hard at the given times.
+SHORT_W, SHORT_H = 1080, 1920
+SHORT_TOP = 420  # top of the picture when a title stands above it
+SHORT_CAPTION_Y = 1300  # lowest centre of a subtitle; platforms lay their own
+# buttons and text over the bottom of the frame
+SHORT_WIDTH = 26  # characters of spoken text shown at once
+SHORT_FADE = 0.04  # seconds of sound fading in and out at each hard cut
+SHORT_MIN = 0.5  # shorter clips are an input error
+SHORT_LOUDNESS = -14  # LUFS, the level most platforms play speech at
+SHORT_LABEL = 60  # characters of a title, tagline or label
+SHORT_FONT = "Arial"
+SENTENCE_PAUSE = 2.0  # seconds without words that end a line of `--sentences`
 
 CUE_PATTERN = re.compile(
     r"^(?:(\d+):)?(\d\d):(\d\d[.,]\d+)\s+-->\s+(?:(\d+):)?(\d\d):(\d\d[.,]\d+)"
@@ -86,7 +104,7 @@ MONTHS = frozenset(
 QUOTES = "\"')](['" + "".join(map(chr, (0x201C, 0x201D, 0x201E, 0x2019, 0xBB, 0xAB)))
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 LANGUAGE_PATTERN = re.compile(r"[a-z]{2,3}|auto")  # used with fullmatch
-CLIPS_BLOCK = re.compile(r"^```gistcut[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+ACCENT_PATTERN = re.compile(r"[0-9a-fA-F]{6}")  # used with fullmatch
 
 Cue = tuple[float, float, str]  # start and end in seconds, text
 
@@ -652,22 +670,24 @@ def stack(top: list[Cue], bottom: list[Cue]) -> list[Cue]:
 # ===== Clips from a file =====
 
 
-def clip_lines(text: str, markdown: bool = False) -> list[list[str]]:
+def clip_lines(text: str, markdown: bool = False, block: str = "gistcut") -> list[list[str]]:
     """Reads clips written one per line as `FROM TO TITLE`.
 
     Times and title are separated by spaces or tabs; the title is the rest of
     the line. Brackets around a time, as in `[07:13]`, are dropped. Empty lines
     and lines starting with `#` are skipped. In Markdown only the lines inside
-    code blocks marked ```gistcut count, so the clips can live in the summary.
+    code blocks marked with `block` count (```gistcut for a cut,
+    ```gistcut-short for a short), so the clips can live in the summary.
 
     Raises:
         InputError: if a Markdown file has no such block or a line has fewer
             than three fields.
     """
     if markdown:
-        blocks = CLIPS_BLOCK.findall(text)
+        pattern = re.compile(rf"^```{re.escape(block)}[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+        blocks = pattern.findall(text)
         if not blocks:
-            raise InputError("--clips: the Markdown file has no ```gistcut block")
+            raise InputError(f"--clips: the Markdown file has no ```{block} block")
         text = "\n".join(blocks)
     result = []
     for line in text.splitlines():
@@ -679,6 +699,394 @@ def clip_lines(text: str, markdown: bool = False) -> list[list[str]]:
             raise InputError(f"--clips: expected FROM TO TITLE, found: {line}")
         result.append([fields[0].strip("[]"), fields[1].strip("[]"), fields[2]])
     return result
+
+
+# ===== Sentences with exact times =====
+
+
+def spoken_items(text: str) -> list[Cue]:
+    """Like `subtitle_items`, but keeps cues without length.
+
+    whisper.cpp gives some words a start equal to their end; a subtitle track
+    can do without them, a list of what is said cannot.
+    """
+    if is_rolling(text):
+        return subtitle_items(text)
+    items = []
+    for start, end, content in cues(text):
+        lines = [line for line in (clean(raw) for raw in content) if line]
+        if lines:
+            items.append((start, max(start, end), " ".join(lines)))
+    return items
+
+
+def timed_words(items: list[Cue]) -> list[Cue]:
+    """Splits cues into words, each with its own start and end.
+
+    A cue of one word, as whisper.cpp writes them, keeps its times. A cue of
+    several words shares its time evenly among them, which is as close as
+    subtitles without word times get.
+    """
+    result: list[Cue] = []
+    for start, end, text in items:
+        words = text.split()
+        if not words:
+            continue
+        step = (end - start) / len(words)
+        for i, word in enumerate(words):
+            result.append((start + i * step, start + (i + 1) * step, word))
+    return result
+
+
+def sentence_lines(text: str) -> list[str]:
+    """One line per sentence with its exact start and end in seconds.
+
+    Each line reads `[01:16] 76.46-104.60 Text`. Inside a sentence, the start
+    of every part after a comma, semicolon or colon is marked as `@78.50`, so
+    a short can begin in the middle of a sentence. A pause of more than 2 s
+    also ends a line, for subtitles without punctuation.
+    """
+    words = timed_words(spoken_items(text))
+    lines: list[str] = []
+    group: list[Cue] = []
+
+    def flush() -> None:
+        if not group:
+            return
+        parts = [group[0][2]]
+        for (_s, _e, before), (s, _e2, word) in itertools.pairwise(group):
+            parts.append(f"@{s:.2f} {word}" if before.endswith((",", ";", ":")) else word)
+        start, end = group[0][0], group[-1][1]
+        lines.append(f"[{clock(start)}] {start:.2f}-{end:.2f} {' '.join(parts)}")
+        group.clear()
+
+    for i, item in enumerate(words):
+        if group and item[0] - group[-1][1] > SENTENCE_PAUSE:
+            flush()
+        group.append(item)
+        following = words[i + 1][2] if i + 1 < len(words) else None
+        if ends_sentence(item[2], following):
+            flush()
+    flush()
+    return lines
+
+
+# ===== Shorts =====
+
+
+@dataclass
+class Region:
+    """A rectangle of the source picture, in pixels."""
+
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+@dataclass
+class Placed:
+    """A region and where it lands on the portrait frame."""
+
+    region: Region
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+@dataclass
+class Layout:
+    """The regions on the portrait frame and the centre of the subtitles."""
+
+    placed: list[Placed]
+    caption_y: int
+
+
+def _even(value: float) -> int:
+    return max(2, round(value / 2) * 2)
+
+
+def check_region(values: Sequence[int], width: int, height: int) -> Region:
+    """Checks `--region X Y W H` against the size of the picture.
+
+    Raises:
+        InputError: if the rectangle is smaller than 16 pixels a side or
+            reaches outside the picture.
+    """
+    x, y, w, h = values
+    if w < 16 or h < 16 or x < 0 or y < 0 or x + w > width or y + h > height:
+        raise InputError(
+            f"--region {x} {y} {w} {h} does not fit into the picture of {width}x{height}"
+        )
+    return Region(x, y, w, h)
+
+
+def short_layout(regions: list[Region], header: bool) -> Layout:
+    """Stacks the regions top to bottom on the 1080x1920 frame.
+
+    Every region is scaled to the full width. With a title the stack starts
+    at y 420 below it, without one it is centred. A stack too tall for the
+    space below the title is centred on the frame instead, and the title
+    stands on the picture; a stack taller than the frame is scaled down to
+    its height. The subtitles go on the seam between the first two regions,
+    where they cover no face, or with one region below the picture, at most
+    at y 1300, because platforms put their own buttons over the bottom.
+    """
+    sizes = [(SHORT_W, SHORT_W * r.h / r.w) for r in regions]
+    stack = sum(h for _w, h in sizes)
+    if stack > SHORT_H:
+        sizes = [(w * SHORT_H / stack, h * SHORT_H / stack) for w, h in sizes]
+        stack = SHORT_H
+    if header and stack <= SHORT_H - SHORT_TOP:
+        top = SHORT_TOP
+    else:
+        top = (SHORT_H - stack) / 2
+    placed = []
+    y = top
+    for r, (w, h) in zip(regions, sizes, strict=True):
+        x = round((SHORT_W - w) / 4) * 2
+        placed.append(Placed(r, x, round(y / 2) * 2, _even(w), _even(h)))
+        y += h
+    if len(placed) > 1:
+        caption_y = placed[0].y + placed[0].h
+    else:
+        caption_y = min(placed[0].y + placed[0].h + 110, SHORT_CAPTION_Y)
+    return Layout(placed, caption_y)
+
+
+def short_chunks(words: list[Cue]) -> list[list[Cue]]:
+    """Groups words into the pieces of spoken text shown at once.
+
+    A piece ends after a sentence, after a comma once it holds 12
+    characters, before it would pass 26 characters, and before a pause of
+    more than 1 s.
+    """
+    chunks: list[list[Cue]] = []
+    group: list[Cue] = []
+    for i, word in enumerate(words):
+        if group and (
+            word[0] - group[-1][1] > SUBTITLE_PAUSE
+            or len(" ".join([*(w[2] for w in group), word[2]])) > SHORT_WIDTH
+        ):
+            chunks.append(group)
+            group = []
+        group.append(word)
+        length = len(" ".join(w[2] for w in group))
+        following = words[i + 1][2] if i + 1 < len(words) else None
+        if ends_sentence(word[2], following) or (word[2].endswith((",", ";", ":")) and length >= 12):
+            chunks.append(group)
+            group = []
+    if group:
+        chunks.append(group)
+    return chunks
+
+
+def short_cues(words: list[Cue], clips: list[Clip], d: list[float]) -> list[Cue]:
+    """The burned-in subtitles of a short: pieces of spoken text at their place in the cut.
+
+    Only words that start inside a clip count. A piece shows until the next
+    one starts, or 0.25 s past its last word before a pause, and never past
+    the end of its clip. The first piece of every clip starts with a capital
+    letter, because a clip may begin in the middle of a sentence.
+    """
+    result: list[Cue] = []
+    offset = 0.0
+    for c, length in zip(clips, d, strict=True):
+        inside = [
+            (s - c.start + offset, e - c.start + offset, CONTROL.sub("", w))
+            for s, e, w in words
+            if c.start <= s < c.start + length - 0.05
+        ]
+        parts = short_chunks([w for w in inside if w[2]])
+        for i, part in enumerate(parts):
+            a = part[0][0]
+            b = part[-1][1] + 0.25
+            if i + 1 < len(parts) and parts[i + 1][0][0] - part[-1][1] <= SUBTITLE_PAUSE:
+                b = parts[i + 1][0][0]
+            elif i + 1 < len(parts):
+                b = min(b, parts[i + 1][0][0])
+            b = min(b, offset + length)
+            text = " ".join(w for _s, _e, w in part)
+            if i == 0:
+                text = text[:1].upper() + text[1:]
+            if b - a >= SUBTITLE_MIN:
+                result.append((round(a, 3), round(b, 3), text))
+        offset += length
+    return result
+
+
+def ass_text(value: str) -> str:
+    """Keeps text in an ASS subtitle file from being read as markup.
+
+    `{` and `}` would start and end an override block that libass hides, so
+    they become their full-width forms; a word joiner (U+2060) after `\\`
+    keeps `\\N` and the like as written. Line breaks become `\\N`, control
+    characters are removed.
+    """
+    lines = []
+    for line in value.split("\n"):
+        line = CONTROL.sub("", line).replace("\\", "\\\u2060")
+        lines.append(line.replace("{", "\uff5b").replace("}", "\uff5d"))
+    return "\\N".join(lines)
+
+
+def _ass_time(sec: float) -> str:
+    cs = round(sec * 100)
+    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def _ass_colour(rgb: str) -> str:
+    return f"&H00{rgb[4:6]}{rgb[2:4]}{rgb[0:2]}".upper()
+
+
+def ass_document(
+    cues: list[Cue],
+    layout: Layout,
+    length: float,
+    title: str = "",
+    tagline: str = "",
+    labels: Sequence[str] = (),
+    accent: str = "CCCCCC",
+) -> str:
+    """The ASS file that libass draws onto the short.
+
+    The title and the tagline stand centred above the picture, the labels in
+    a dark box in a corner of their region: the first at the top, every other
+    one at the bottom, away from the subtitles on the seam. The spoken text is
+    white with a black outline, centred on `layout.caption_y`.
+    """
+    styles = [
+        f"Style: Spoken,{SHORT_FONT},74,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        "1,0,0,0,100,100,0,0,1,6,0,5,70,70,0,1",
+        f"Style: Title,{SHORT_FONT},78,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
+        "1,0,0,0,100,100,0,0,1,3,0,5,60,60,0,1",
+        f"Style: Tagline,{SHORT_FONT},44,{_ass_colour(accent)},&H00FFFFFF,&H00000000,&H00000000,"
+        "1,0,0,0,100,100,2,0,1,2,0,5,60,60,0,1",
+        f"Style: Label,{SHORT_FONT},34,&H00FFFFFF,&H00FFFFFF,&H90000000,&H90000000,"
+        "1,0,0,0,100,100,0,0,3,8,0,7,0,0,0,1",
+    ]
+    whole = f"0:00:00.00,{_ass_time(length)}"
+    events = []
+    if title:
+        events.append(f"Dialogue: 1,{whole},Title,,0,0,0,,{{\\pos(540,250)}}{ass_text(title)}")
+    if tagline:
+        y = 340 if title else 250
+        events.append(f"Dialogue: 1,{whole},Tagline,,0,0,0,,{{\\pos(540,{y})}}{ass_text(tagline)}")
+    for i, (label, p) in enumerate(zip(labels, layout.placed, strict=False)):
+        corner = f"\\an7\\pos({p.x + 24},{p.y + 20})" if i == 0 else f"\\an1\\pos({p.x + 24},{p.y + p.h - 20})"
+        events.append(f"Dialogue: 1,{whole},Label,,0,0,0,,{{{corner}}}{ass_text(label)}")
+    for start, end, text in cues:
+        events.append(
+            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Spoken,,0,0,0,,"
+            f"{{\\pos(540,{layout.caption_y})}}{ass_text(text)}"
+        )
+    return "\n".join(
+        [
+            "[Script Info]",
+            "ScriptType: v4.00+",
+            f"PlayResX: {SHORT_W}",
+            f"PlayResY: {SHORT_H}",
+            "WrapStyle: 0",
+            "ScaledBorderAndShadow: yes",
+            "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+            "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+            "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+            *styles,
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            *events,
+            "",
+        ]
+    )
+
+
+def layout_graph(source: str, layout: Layout, fps: Fraction, ass: str) -> str:
+    """Filters that put the regions of `[source]` on the portrait frame and draw the ASS file.
+
+    The ASS file name is relative: ffmpeg runs in the working folder, so no
+    path has to be escaped for the filter syntax. Output: `[vout]`.
+    """
+    n = len(layout.placed)
+    parts = [f"[{source}]split={n}" + "".join(f"[s{k}]" for k in range(n))]
+    for k, p in enumerate(layout.placed):
+        r = p.region
+        parts.append(f"[s{k}]crop={r.w}:{r.h}:{r.x}:{r.y},scale={p.w}:{p.h},setsar=1[p{k}]")
+    parts.append(f"color=c=0x111111:s={SHORT_W}x{SHORT_H}:r={fps.numerator}/{fps.denominator}[bg]")
+    below = "bg"
+    for k, p in enumerate(layout.placed):
+        parts.append(f"[{below}][p{k}]overlay={p.x}:{p.y}:shortest=1[o{k}]")
+        below = f"o{k}"
+    parts.append(f"[{below}]subtitles=filename={ass},format=yuv420p[vout]")
+    return ";".join(parts)
+
+
+def short_graph(d: list[float], layout: Layout, fps: Fraction, ass: str, track: int = 0, video: int = 0) -> str:
+    """The filter_complex of a short: hard cuts, the portrait layout, even loudness.
+
+    Every clip is brought to a constant frame rate and trimmed to its length;
+    its sound fades in and out over 0.04 s, so the hard cut does not click.
+    The joined sound is brought to -14 LUFS. Outputs: `[vout]` and `[aout]`.
+    """
+    parts = []
+    rate = f"fps={fps.numerator}/{fps.denominator}"
+    for i, di in enumerate(d):
+        parts.append(f"[{i}:v:{video}]{rate},trim=duration={di:.6f},setpts=PTS-STARTPTS[v{i}]")
+        parts.append(
+            f"[{i}:a:{track}]atrim=duration={di:.6f},asetpts=PTS-STARTPTS,aresample=48000,"
+            f"afade=t=in:d={SHORT_FADE},afade=t=out:st={di - SHORT_FADE:.6f}:d={SHORT_FADE}[a{i}]"
+        )
+    joined = "".join(f"[v{i}][a{i}]" for i in range(len(d)))
+    parts.append(f"{joined}concat=n={len(d)}:v=1:a=1[vc][ac]")
+    parts.append(layout_graph("vc", layout, fps, ass))
+    parts.append(f"[ac]loudnorm=I={SHORT_LOUDNESS}:TP=-1.5:LRA=11,aresample=48000[aout]")
+    return ";".join(parts)
+
+
+def bands(values: Sequence[float], threshold: float, minimum: int = 16) -> list[tuple[int, int]]:
+    """Runs of at least `minimum` values above `threshold`, as (first, past the last)."""
+    result = []
+    start = None
+    for i, v in enumerate([*values, -math.inf]):
+        if v > threshold and start is None:
+            start = i
+        elif v <= threshold and start is not None:
+            if i - start >= minimum:
+                result.append((start, i))
+            start = None
+    return result
+
+
+def content_bands(gray: bytes, width: int, height: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Where a picture differs from its background, as row bands and column bands.
+
+    The background is the most frequent grey value. A row belongs to the
+    content when more than 30 % of its pixels differ from it by more than 10;
+    the columns are measured inside the tallest row band. A video call shows
+    its tiles this way, with the toolbars outside; two tiles that touch stay
+    one column band.
+    """
+    counts = [0] * 256
+    for v in gray[:: max(1, len(gray) // 100000)]:
+        counts[v] += 1
+    background = counts.index(max(counts))
+
+    def share(pixels: bytes) -> float:
+        return sum(1 for v in pixels if abs(v - background) > 10) / max(1, len(pixels))
+
+    rows = bands([share(gray[y * width : (y + 1) * width : 2]) for y in range(height)], 0.3)
+    if not rows:
+        return [], []
+    top, bottom = max(rows, key=lambda r: r[1] - r[0])
+    step = max(1, (bottom - top) // 200)
+    columns = bands(
+        [share(bytes(gray[y * width + x] for y in range(top, bottom, step))) for x in range(width)],
+        0.3,
+    )
+    return rows, columns
 
 
 # ===== MP4 boxes =====
@@ -972,11 +1380,19 @@ def place(result: Path, target: Path) -> None:
 
 
 def program(name: str, hint: str) -> str:
-    """Finds a program on PATH.
+    """Finds a program: the path in `GISTCUT_FFMPEG`, `GISTCUT_FFPROBE` or
+    `GISTCUT_WHISPER_CLI` if set, otherwise on PATH.
 
     Raises:
         InputError: if it is missing.
     """
+    variable = "GISTCUT_" + name.upper().replace("-", "_")
+    chosen = os.environ.get(variable, "")
+    if chosen:
+        path = _absolute(chosen)
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            raise InputError(f"{variable}: {chosen} is not a program")
+        return str(path)
     found = shutil.which(name)
     if not found:
         raise InputError(f"{name} not found on PATH; {hint}")
@@ -1026,14 +1442,40 @@ def save_text(name: str, text: str) -> Path:
     return target
 
 
+def keep_picture(result: Path, name: str) -> Path:
+    """Moves a picture to `<cache>/frames/<name>` and returns its path.
+
+    Where that folder cannot be created or written to, the picture goes to a
+    new folder in the system's temporary folder instead.
+    """
+    folder = cache_dir() / "frames"
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = folder / name
+        place(result, target)
+    except OSError:
+        logger.info("Cannot write to %s, saving in %s", folder, tempfile.gettempdir())
+        target = Path(tempfile.mkdtemp(prefix="gistcut-")) / name
+        place(result, target)
+    return target
+
+
 # ===== External programs =====
 
 FFMPEG_HINT = "install ffmpeg (brew install ffmpeg, apt install ffmpeg)"
 WHISPER_HINT = "install whisper.cpp (brew install whisper-cpp, or build it from source)"
+LIBASS_HINT = (
+    "short needs an ffmpeg with libass, which draws the subtitles into the picture. "
+    "On macOS: brew install ffmpeg-full, then set "
+    "GISTCUT_FFMPEG=/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg; "
+    "the ffmpeg of Debian, Ubuntu and Fedora has it"
+)
 
 
-def execute(command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
-    """Runs a program without stdin.
+def execute(
+    command: list[str], timeout: int, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Runs a program without stdin, in `cwd` if given.
 
     Raises:
         RunError: on an exit code other than 0 or a timeout.
@@ -1047,6 +1489,7 @@ def execute(command: list[str], timeout: int) -> subprocess.CompletedProcess[str
             text=True,
             timeout=timeout,
             check=False,
+            cwd=cwd,
         )
     except subprocess.TimeoutExpired as e:
         raise RunError(f"{name}: timed out") from e
@@ -1065,6 +1508,8 @@ class Source:
     duration: float  # usable length: the shorter of the chosen picture and sound
     fps: Fraction
     video_index: int  # index among the video streams, cover images skipped
+    width: int = 0
+    height: int = 0
 
 
 def _duration(entry: dict) -> float | None:
@@ -1075,7 +1520,7 @@ def _duration(entry: dict) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def probe(ffprobe: str, video: Path, track: int) -> Source:
+def probe(ffprobe: str, video: Path, track: int | None) -> Source:
     """Reads the usable duration, the frame rate and the picture stream.
 
     Cover images (`attached_pic`) do not count as picture. The duration is the
@@ -1091,7 +1536,7 @@ def probe(ffprobe: str, video: Path, track: int) -> Source:
         [
             ffprobe, "-v", "error",
             "-show_entries",
-            "stream=codec_type,r_frame_rate,avg_frame_rate,duration"
+            "stream=codec_type,r_frame_rate,avg_frame_rate,duration,width,height"
             ":stream_disposition=attached_pic:format=duration",
             "-of", "json", str(video),
         ],
@@ -1106,7 +1551,7 @@ def probe(ffprobe: str, video: Path, track: int) -> Source:
     ]
     if not pictures:
         raise InputError(f"{video.name}: no video picture; cut needs a video, not an audio file")
-    if track >= len(audios):
+    if track is not None and track >= len(audios):
         raise InputError(f"--audio-track {track}: the video has {len(audios)} audio stream(s)")
     picture = videos[pictures[0]]
     fps = Fraction(30)
@@ -1118,11 +1563,13 @@ def probe(ffprobe: str, video: Path, track: int) -> Source:
         if 0 < rate <= 240:
             fps = rate
             break
-    lengths_found = [x for x in (_duration(picture), _duration(audios[track])) if x]
+    lengths_found = [x for x in (_duration(picture), _duration(audios[track]) if track is not None else None) if x]
     duration = min(lengths_found) if lengths_found else _duration(data.get("format", {}))
     if duration is None:
         raise InputError(f"{video.name}: ffprobe reports no duration")
-    return Source(duration, fps, pictures[0])
+    return Source(
+        duration, fps, pictures[0], int(picture.get("width") or 0), int(picture.get("height") or 0)
+    )
 
 
 def render(
@@ -1291,11 +1738,16 @@ def run_transcript(args: argparse.Namespace) -> int:
     subs = existing_file(args.subs, (".vtt", ".srt"))
     if args.block < 1:
         raise InputError("--block must be at least 1")
-    lines, notes = transcript_lines(read_subtitles(subs), args.block)
+    if args.sentences:
+        lines = sentence_lines(read_subtitles(subs))
+        notes = [f"{len(lines)} sentences"]
+    else:
+        lines, notes = transcript_lines(read_subtitles(subs), args.block)
     if len(lines) == 0:
         raise InputError(f"{subs.name} contains no subtitles")
     if args.save:
-        print(save_text(f"{subs.stem}.txt", "\n".join(lines) + "\n"))
+        name = f"{subs.stem}-sentences.txt" if args.sentences else f"{subs.stem}.txt"
+        print(save_text(name, "\n".join(lines) + "\n"))
     else:
         for line in lines:
             print(line)
@@ -1432,20 +1884,31 @@ def split_paths(out: Path, count: int) -> list[Path]:
     return [out.with_name(f"{out.stem}-{i:0{width}d}{out.suffix}") for i in range(1, count + 1)]
 
 
-def run_cut(args: argparse.Namespace) -> int:
-    """Cuts the clips into one MP4, or one per clip, and returns the exit code."""
-    video = existing_file(args.video)
-    subs = existing_file(args.subs, (".vtt", ".srt"))
-    inputs = [video, subs]
+def requested_clips(
+    args: argparse.Namespace, inputs: list[Path], block: str = "gistcut"
+) -> list[tuple[float, float, str]]:
+    """The clips from `--clip` and `--clips`; the clips file joins `inputs`.
+
+    Raises:
+        InputError: if there are none or one is invalid.
+    """
     raw = list(args.clip or [])
     if args.clips:
         listing = existing_file(args.clips)
         inputs.append(listing)
         markdown = listing.suffix.lower() in (".md", ".markdown")
-        raw += clip_lines(listing.read_text(encoding="utf-8-sig"), markdown)
+        raw += clip_lines(listing.read_text(encoding="utf-8-sig"), markdown, block)
     if not raw:
         raise InputError("No clips: use --clip or --clips")
-    wished = check_clips(raw)
+    return check_clips(raw)
+
+
+def run_cut(args: argparse.Namespace) -> int:
+    """Cuts the clips into one MP4, or one per clip, and returns the exit code."""
+    video = existing_file(args.video)
+    subs = existing_file(args.subs, (".vtt", ".srt"))
+    inputs = [video, subs]
+    wished = requested_clips(args, inputs)
     # with --split, --out only names the files, so it may exist
     out = output_path(args.out, ".mp4", args.force or args.split, tuple(inputs))
     if args.audio_track < 0:
@@ -1528,6 +1991,223 @@ def run_cut(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_frame(args: argparse.Namespace) -> int:
+    """Saves one picture of the video and prints where its content lies.
+
+    The picture goes to `<cache>/frames/`, for Claude to look at before it
+    chooses the regions of a short. The content bands give the exact pixel
+    rows and columns of tiles or a picture inside black borders.
+    """
+    video = existing_file(args.video)
+    at = parse_time(args.at)
+    ffmpeg = program("ffmpeg", FFMPEG_HINT)
+    ffprobe = program("ffprobe", FFMPEG_HINT)
+    source = probe_picture(ffprobe, video)
+    if at >= source.duration:
+        raise InputError(f"--at {args.at} is after the end of the video ({clock(source.duration)})")
+    with work_folder() as tmp:
+        folder = Path(tmp)
+        png, raw = folder / "frame.png", folder / "frame.gray"
+        for target, codec in ((png, ["-c:v", "png"]), (raw, ["-f", "rawvideo", "-pix_fmt", "gray"])):
+            execute(
+                [
+                    ffmpeg, "-nostdin", "-n", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{at:.3f}", "-i", str(video), "-map", f"0:v:{source.video_index}",
+                    "-frames:v", "1", *codec, str(target),
+                ],
+                TIMEOUT_PROBE,
+            )
+        gray = raw.read_bytes()
+        if len(gray) != source.width * source.height:
+            raise RunError("ffmpeg wrote no picture at that time")
+        rows, columns = content_bands(gray, source.width, source.height)
+        kept = keep_picture(png, f"{video.stem}-{at:.0f}s.png")
+    print(kept)
+    print(f"picture: {source.width}x{source.height}")
+    print("content rows: " + (", ".join(f"{a}-{b}" for a, b in rows) or "none"))
+    if rows:
+        top, bottom = max(rows, key=lambda r: r[1] - r[0])
+        shown = ", ".join(f"{a}-{b}" for a, b in columns) or "none"
+        print(f"content columns in rows {top}-{bottom}: {shown}")
+    return 0
+
+
+def probe_picture(ffprobe: str, video: Path, track: int | None = None) -> Source:
+    """`probe` that also needs the size of the picture; without `track` no sound is needed.
+
+    Raises:
+        InputError: as `probe`, and if the picture has no size.
+    """
+    source = probe(ffprobe, video, track)
+    if not (source.width and source.height):
+        raise InputError(f"{video.name}: ffprobe reports no picture size")
+    return source
+
+
+def has_filter(ffmpeg: str, name: str) -> bool:
+    """True if this ffmpeg was built with the filter `name`."""
+    done = execute([ffmpeg, "-hide_banner", "-filters"], TIMEOUT_PROBE)
+    return re.search(rf"(?m)^\s*\S+\s+{re.escape(name)}\s", done.stdout) is not None
+
+
+def check_text(option: str, value: str) -> str:
+    """Checks a title, tagline or label.
+
+    Raises:
+        InputError: if it is longer than 60 characters or has control characters.
+    """
+    value = value.strip()
+    if len(value) > SHORT_LABEL or CONTROL.search(value):
+        raise InputError(f"{option}: at most 60 characters, without control characters")
+    return value
+
+
+def verify_short(ffprobe: str, path: Path, expected: float) -> None:
+    """Checks that the short is a 1080x1920 H.264 picture with sound of the expected length.
+
+    Raises:
+        RunError: if a stream is missing, has another size or another length.
+    """
+    done = execute(
+        [
+            ffprobe, "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,width,height,duration",
+            "-of", "json", str(path),
+        ],
+        TIMEOUT_PROBE,
+    )
+    streams = json.loads(done.stdout).get("streams", [])
+    for kind in ("video", "audio"):
+        found = [s for s in streams if s.get("codec_type") == kind]
+        if len(found) != 1:
+            raise RunError(f"The short has {len(found)} {kind} streams instead of 1")
+        length = float(found[0].get("duration", 0))
+        if abs(length - expected) > 0.2:
+            raise RunError(f"{kind} stream: {length:.2f} s instead of {expected:.2f} s")
+    picture = next(s for s in streams if s.get("codec_type") == "video")
+    if (picture.get("width"), picture.get("height"), picture.get("codec_name")) != (SHORT_W, SHORT_H, "h264"):
+        raise RunError(
+            f"The short is {picture.get('width')}x{picture.get('height')} "
+            f"{picture.get('codec_name')} instead of {SHORT_W}x{SHORT_H} h264"
+        )
+    if len(streams) != 2:
+        raise RunError(f"The short has {len(streams)} streams instead of 2")
+
+
+def run_short(args: argparse.Namespace) -> int:
+    """Cuts the clips at their exact times into a portrait MP4 with burned-in subtitles.
+
+    The clips keep the order they are given in, because a short opens with its
+    strongest line. With --preview only one picture of the layout is written,
+    to the cache folder, and its path printed.
+    """
+    video = existing_file(args.video)
+    subs = existing_file(args.subs, (".vtt", ".srt"))
+    inputs = [video, subs]
+    wished = requested_clips(args, inputs, "gistcut-short")
+    out = output_path(args.out, ".mp4", args.force or args.preview, tuple(inputs))
+    if args.audio_track < 0:
+        raise InputError("--audio-track must be 0 or more")
+    title = check_text("--title", args.title or "")
+    tagline = check_text("--tagline", args.tagline or "")
+    labels = [check_text("--label", label) for label in args.label or []]
+    regions_raw = args.region or []
+    if len(labels) > max(1, len(regions_raw)):
+        raise InputError("--label: at most one label per --region")
+    if not ACCENT_PATTERN.fullmatch(args.accent):
+        raise InputError("--accent must be a colour as six hex digits, such as CF733C")
+    clips = [Clip(b, f, t) for b, f, t in wished]
+    for c in clips:
+        if c.end - c.start < SHORT_MIN:
+            raise InputError(f"The clip from {clock(c.start)} is shorter than 0.5 s")
+    text = read_subtitles(subs)
+    words = timed_words(spoken_items(text))
+    if not words:
+        raise InputError(f"{subs.name} contains no words")
+    if args.dry_run:
+        d = [c.end - c.start for c in clips]
+        report_short(clips, d)
+        print(f"Total {sum(d):.1f} s, {len(d)} clips (dry run)")
+        return 0
+
+    ffmpeg = program("ffmpeg", FFMPEG_HINT)
+    ffprobe = program("ffprobe", FFMPEG_HINT)
+    if not has_filter(ffmpeg, "subtitles"):
+        raise InputError(f"{ffmpeg} has no subtitles filter; {LIBASS_HINT}")
+    source = probe_picture(ffprobe, video, args.audio_track)
+    for c in clips:
+        if c.end > source.duration:
+            raise InputError(f"{c.title}: ends after the end of the video ({clock(source.duration)})")
+    regions = [check_region(r, source.width, source.height) for r in regions_raw] or [
+        Region(0, 0, source.width, source.height)
+    ]
+    layout = short_layout(regions, bool(title or tagline))
+    d = lengths(clips, source.fps)
+    if any(di <= 2 * SHORT_FADE for di in d):
+        raise InputError("A clip is shorter than two frames")
+    spoken = short_cues(words, clips, d)
+    length = sum(d)
+
+    with work_folder() as tmp:
+        folder = Path(tmp)
+        if args.preview:
+            sample = [(0.0, 1.0, spoken[0][2] if spoken else "Spoken text")]
+            (folder / "short.ass").write_text(
+                ass_document(sample, layout, 1.0, title, tagline, labels, args.accent.upper()),
+                encoding="utf-8",
+            )
+            at = clips[0].start + min(1.0, d[0] / 2)
+            png = folder / "preview.png"
+            execute(
+                [
+                    ffmpeg, "-nostdin", "-n", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{at:.3f}", "-i", str(video),
+                    "-filter_complex",
+                    f"[0:v:{source.video_index}]setpts=PTS-STARTPTS[src];"
+                    + layout_graph("src", layout, source.fps, "short.ass"),
+                    "-map", "[vout]", "-frames:v", "1", "-c:v", "png", str(png),
+                ],
+                TIMEOUT_CUT,
+                cwd=folder,
+            )
+            print(keep_picture(png, f"{out.stem}-preview.png"))
+            return 0
+        (folder / "short.ass").write_text(
+            ass_document(spoken, layout, length, title, tagline, labels, args.accent.upper()),
+            encoding="utf-8",
+        )
+        command = [ffmpeg, "-nostdin", "-n", "-hide_banner", "-loglevel", "error"]
+        for c, di in zip(clips, d, strict=True):
+            command += ["-ss", f"{c.start:.3f}", "-t", f"{di + 0.1:.3f}", "-i", str(video)]
+        result = folder / "short.mp4"
+        command += [
+            "-filter_complex",
+            short_graph(d, layout, source.fps, "short.ass", args.audio_track, source.video_index),
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+            "-movflags", "+faststart",
+            str(result),
+        ]
+        logger.info("Cutting a short of %d clips, %.1f s", len(clips), length)
+        execute(command, TIMEOUT_CUT, cwd=folder)
+        verify_short(ffprobe, result, length)
+        place(result, out)
+    size = out.stat().st_size / 1024 / 1024
+    print(out)
+    print(f"{size:.0f} MB, {length:.1f} s, {len(clips)} clips, {len(spoken)} subtitles")
+    report_short(clips, d)
+    return 0
+
+
+def report_short(clips: list[Clip], d: list[float]) -> None:
+    """Prints one line per clip of a short, times to a tenth of a second."""
+    offset = 0.0
+    for c, di in zip(clips, d, strict=True):
+        print(f"in short from {offset:.1f} s | original {c.start:.2f}-{c.end:.2f} | {c.title}")
+        offset += di
+
+
 # ===== Command line =====
 
 
@@ -1549,6 +2229,11 @@ def parser() -> argparse.ArgumentParser:
     t.add_argument("--block", type=int, default=60, metavar="SECONDS", help="seconds per line (default 60)")
     t.add_argument(
         "--save", action="store_true", help="write to the cache folder and print the path"
+    )
+    t.add_argument(
+        "--sentences",
+        action="store_true",
+        help="one line per sentence with its start and end in seconds instead, for a short",
     )
     t.set_defaults(func=run_transcript)
 
@@ -1603,6 +2288,53 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--dry-run", action="store_true", help="snap and list the chapters only")
     c.add_argument("--force", action="store_true", help="replace an existing output file")
     c.set_defaults(func=run_cut)
+
+    f = sub.add_parser("frame", help="one picture of a video, and where its content lies")
+    f.add_argument("video", help="video file")
+    f.add_argument("--at", required=True, metavar="TIME", help="time as seconds or h:mm:ss")
+    f.set_defaults(func=run_frame)
+
+    s = sub.add_parser("short", help="clips at their exact times as a portrait MP4 with burned-in subtitles")
+    s.add_argument("video", help="video file")
+    s.add_argument("--subs", required=True, metavar="FILE", help="subtitles of the video, .vtt or .srt")
+    s.add_argument(
+        "--clip",
+        nargs=3,
+        action="append",
+        metavar=("FROM", "TO", "TITLE"),
+        help="times as seconds or h:mm:ss, and a title; repeatable; the short keeps this order",
+    )
+    s.add_argument(
+        "--clips",
+        metavar="FILE",
+        help="clips from a file, one per line as FROM TO TITLE; in a .md file "
+        "only the lines in gistcut-short code blocks",
+    )
+    s.add_argument("--out", required=True, metavar="FILE", help="output .mp4")
+    s.add_argument(
+        "--region",
+        nargs=4,
+        type=int,
+        action="append",
+        metavar=("X", "Y", "W", "H"),
+        help="part of the picture in pixels; repeatable, stacked top to bottom "
+        "(default: the whole picture)",
+    )
+    s.add_argument("--label", action="append", metavar="TEXT", help="name shown on a region, one per --region")
+    s.add_argument("--title", metavar="TEXT", help="line above the picture")
+    s.add_argument("--tagline", metavar="TEXT", help="smaller line below the title")
+    s.add_argument(
+        "--accent", default="CCCCCC", metavar="RRGGBB", help="colour of the tagline (default CCCCCC)"
+    )
+    s.add_argument("--audio-track", type=int, default=0, metavar="N", help="audio stream, from 0 (default 0)")
+    s.add_argument(
+        "--preview",
+        action="store_true",
+        help="write one picture of the layout to the cache folder instead, and print its path",
+    )
+    s.add_argument("--dry-run", action="store_true", help="list the clips only")
+    s.add_argument("--force", action="store_true", help="replace an existing output file")
+    s.set_defaults(func=run_short)
     return p
 
 

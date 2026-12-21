@@ -752,6 +752,150 @@ def test_clip_lines_errors():
         g.clip_lines("4 7\n")
 
 
+def test_cut_and_short_read_their_own_blocks():
+    text = "```gistcut\n4 7 Cut\n```\n\n```gistcut-short\n9 10 Short\n```\n"
+    assert g.clip_lines(text, markdown=True) == [["4", "7", "Cut"]]
+    assert g.clip_lines(text, markdown=True, block="gistcut-short") == [["9", "10", "Short"]]
+    with pytest.raises(g.InputError, match="no ```gistcut-short block"):
+        g.clip_lines("```gistcut\n4 7 Cut\n```\n", markdown=True, block="gistcut-short")
+
+
+# ===== Sentences and shorts =====
+
+WORD_VTT = """WEBVTT
+
+00:00:01.000 --> 00:00:01.400
+ Yes,
+
+00:00:01.500 --> 00:00:01.500
+ nevertheless
+
+00:00:01.600 --> 00:00:02.000
+ we
+
+00:00:02.100 --> 00:00:02.600
+ go.
+
+00:00:05.000 --> 00:00:05.500
+ Then
+
+00:00:05.600 --> 00:00:06.000
+ more
+"""
+
+
+def test_spoken_items_keep_words_without_length():
+    assert [t for _s, _e, t in g.spoken_items(WORD_VTT)] == [
+        "Yes,", "nevertheless", "we", "go.", "Then", "more",
+    ]
+    assert "nevertheless" not in [t for _s, _e, t in g.subtitle_items(WORD_VTT)]
+
+
+def test_timed_words_share_a_cue():
+    assert g.timed_words([(0.0, 1.0, "one two"), (2.0, 2.5, "three")]) == [
+        (0.0, 0.5, "one"), (0.5, 1.0, "two"), (2.0, 2.5, "three"),
+    ]
+
+
+def test_sentence_lines_mark_parts_and_pauses():
+    assert g.sentence_lines(WORD_VTT) == [
+        "[00:01] 1.00-2.60 Yes, @1.50 nevertheless we go.",
+        "[00:05] 5.00-6.00 Then more",
+    ]
+
+
+def _words(text: str, start: float = 0.0, step: float = 0.5) -> list:
+    return [(start + i * step, start + i * step + 0.4, w) for i, w in enumerate(text.split())]
+
+
+def test_short_chunks_break_at_sentence_comma_width_and_pause():
+    chunks = g.short_chunks(_words("Hi. A long enough clause, then words that keep going on and on"))
+    texts = [" ".join(w for _s, _e, w in c) for c in chunks]
+    assert texts == ["Hi.", "A long enough clause,", "then words that keep going", "on and on"]
+    assert all(len(t) <= g.SHORT_WIDTH for t in texts)
+    paused = [(0.0, 0.4, "one"), (2.0, 2.4, "two")]
+    assert len(g.short_chunks(paused)) == 2
+
+
+def test_short_cues_follow_the_clips_in_their_order():
+    words = _words("first part of it. second part here.", start=10.0)
+    # clip 1 covers "second part here." (12.0 to 13.5), clip 2 "first part" (10.0 to 11.0)
+    clips = [g.Clip(12.0, 13.5, "B"), g.Clip(10.0, 11.0, "A")]
+    found = g.short_cues(words, clips, [1.5, 1.0])
+    assert found == [(0.0, 1.5, "Second part here."), (1.5, 2.5, "First part")]
+
+
+def test_ass_text_cannot_become_markup():
+    assert g.ass_text("a {\\b1} b\\N c\x07") == "a \uff5b\\\u2060b1\uff5d b\\\u2060N c"
+    assert g.ass_text("two\nlines") == "two\\Nlines"
+
+
+def test_layout_two_tiles_below_a_title():
+    tile = g.Region(962, 266, 956, 546)
+    layout = g.short_layout([tile, g.Region(2, 266, 956, 546)], header=True)
+    assert [(p.x, p.y, p.w, p.h) for p in layout.placed] == [(0, 420, 1080, 616), (0, 1036, 1080, 616)]
+    assert layout.caption_y == 1036
+
+
+def test_layout_one_region():
+    whole = g.short_layout([g.Region(0, 0, 1920, 1080)], header=False)
+    assert [(p.x, p.y, p.w, p.h) for p in whole.placed] == [(0, 656, 1080, 608)]
+    assert whole.caption_y == 1300  # below the picture would be 1374, 1300 is the lowest
+    portrait = g.short_layout([g.Region(656, 0, 608, 1080)], header=True)
+    p = portrait.placed[0]
+    assert (p.x, p.y, p.w, p.h) == (0, 0, 1080, 1918)  # full frame, the title stands on it
+    assert portrait.caption_y == g.SHORT_CAPTION_Y
+
+
+def test_layout_too_tall_is_scaled_down():
+    layout = g.short_layout([g.Region(0, 0, 500, 500)] * 3, header=True)
+    assert sum(p.h for p in layout.placed) <= 1920
+    assert all(p.w == 640 and p.x == 220 for p in layout.placed)
+
+
+def test_check_region():
+    assert g.check_region([0, 180, 640, 360], 1280, 720) == g.Region(0, 180, 640, 360)
+    for bad in ([700, 180, 640, 360], [0, 0, 10, 360], [-1, 0, 100, 100]):
+        with pytest.raises(g.InputError, match="does not fit"):
+            g.check_region(bad, 1280, 720)
+
+
+def test_ass_document_places_labels_away_from_the_seam():
+    layout = g.short_layout([g.Region(0, 0, 640, 360)] * 2, header=True)
+    doc = g.ass_document([(0.0, 1.0, "Hi")], layout, 2.0, "T", "", ["Top", "Bottom"], "CF733C")
+    assert "{\\an7\\pos(24,440)}Top" in doc
+    assert "{\\an1\\pos(24,1616)}Bottom" in doc
+    assert "{\\pos(540,1028)}Hi" in doc
+    assert "Tagline" in doc and "&H003C73CF" in doc  # the accent, as ASS writes it
+    assert "Dialogue: 1,0:00:00.00,0:00:02.00,Title,,0,0,0,,{\\pos(540,250)}T" in doc
+
+
+def test_content_bands_find_a_tile_in_black_borders():
+    width, height = 64, 48
+    gray = bytearray(width * height)
+    for y in range(12, 36):
+        for x in range(8, 56):
+            gray[y * width + x] = 150
+    rows, columns = g.content_bands(bytes(gray), width, height)
+    assert rows == [(12, 36)]
+    assert columns == [(8, 56)]
+
+
+def test_bands():
+    assert g.bands([0, 1, 1, 1, 0, 1], 0.5, minimum=2) == [(1, 4)]
+    assert g.bands([1, 1], 0.5, minimum=1) == [(0, 2)]
+
+
+def test_program_from_the_environment(tmp_path, monkeypatch):
+    tool = tmp_path / "ffmpeg"
+    tool.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("GISTCUT_FFMPEG", str(tool))
+    with pytest.raises(g.InputError, match="GISTCUT_FFMPEG"):
+        g.program("ffmpeg", "")
+    tool.chmod(0o755)
+    assert g.program("ffmpeg", "") == str(tool)
+
+
 def test_split_paths():
     out = Path("/v/talk-gistcut.mp4")
     assert g.split_paths(out, 2) == [Path("/v/talk-gistcut-01.mp4"), Path("/v/talk-gistcut-02.mp4")]

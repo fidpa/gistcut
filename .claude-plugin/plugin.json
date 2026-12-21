@@ -1,7 +1,7 @@
 {
   "name": "gistcut",
-  "version": "0.3.0",
-  "description": "Summarize long local recordings from their subtitles or a whisper.cpp transcript, then cut the highlights you pick into one MP4 with crossfades, chapters and captions.",
+  "version": "0.4.0",
+  "description": "Summarize long local recordings from their subtitles or a whisper.cpp transcript, then cut the highlights you pick into one MP4 with crossfades, chapters and captions, or into a portrait short with burned-in subtitles.",
   "author": {
     "name": "fidpa",
     "url": "https://github.com/fidpa"
@@ -9,5 +9,5 @@
   "homepage": "https://github.com/fidpa/gistcut",
   "repository": "https://github.com/fidpa/gistcut",
   "license": "MIT",
-  "keywords": ["video", "summary", "subtitles", "highlights", "ffmpeg", "whisper"]
+  "keywords": ["video", "summary", "subtitles", "highlights", "shorts", "ffmpeg", "whisper"]
 }

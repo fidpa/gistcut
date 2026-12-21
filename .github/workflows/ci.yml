@@ -19,7 +19,9 @@ jobs:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
     # Ubuntu covers the oldest supported Python and a current one; macOS covers
     # the platform most users run Claude Code on. test_cut.py needs ffmpeg and
-    # runs a real cut on a generated video.
+    # runs a real cut on a generated video. test_short.py renders shorts only
+    # where ffmpeg has libass: the Ubuntu package has it, Homebrew's ffmpeg
+    # does not, so on macOS those tests skip themselves.
     strategy:
       fail-fast: false
       matrix:
