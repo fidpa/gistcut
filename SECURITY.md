@@ -27,8 +27,8 @@ files listed below.
 |---|---|---|
 | the cut | the path given with `--out` | `cut`, only after ffprobe checked it |
 | the transcript | `--out`, or `<media stem>.vtt` next to the media | `transcribe` |
-| working files (extracted audio, chapter list, caption list, unchecked cut) | a temporary folder under `~/Library/Caches/gistcut` on macOS, `${XDG_CACHE_HOME:-~/.cache}/gistcut` elsewhere | removed when the run ends, on errors and on SIGTERM or SIGHUP; a `kill -9` leaves it behind |
-| the condensed transcript | `transcripts/<subtitles stem>.txt` in the same cache folder | `transcript --save`; kept until you delete it, replaced without asking by the next run on subtitles with the same name |
+| working files (extracted audio, chapter list, caption list, unchecked cut) | a temporary folder under `~/Library/Caches/gistcut` on macOS, `${XDG_CACHE_HOME:-~/.cache}/gistcut` elsewhere; where the cache folder cannot be written to, as in the sandbox of Claude Code on macOS, a temporary folder `gistcut-*` in `$TMPDIR` | removed when the run ends, on errors and on SIGTERM or SIGHUP; a `kill -9` leaves it behind |
+| the condensed transcript | `transcripts/<subtitles stem>.txt` in the same cache folder, or `<subtitles stem>.txt` in a new folder `gistcut-*` in `$TMPDIR` when the cache folder cannot be written to | `transcript --save`; kept until you or the system delete it; in the cache folder replaced without asking by the next run on subtitles with the same name |
 
 An existing `--out` file is never replaced without `--force`, and `--out` may
 not be one of the input files. The new file appears in one step once it is

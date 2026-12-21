@@ -8,15 +8,17 @@ a variable frame rate, sound shorter than the picture, odd frame sizes, an
 audio file with a cover image. The caption tests read what a player gets:
 the packets of the caption track, their text and the forced flag. The tests
 skip themselves when ffmpeg or ffprobe is missing, and use a temporary cache
-folder.
+folder; one locks it, as the sandbox of Claude Code does on macOS.
 """
 
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -283,6 +285,28 @@ def test_read_only_folder_fails_before_encoding(media, tmp_path):
     finally:
         locked.chmod(0o755)
     assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+def test_cut_works_when_the_cache_is_locked(media, tmp_path, monkeypatch, caplog):
+    """The sandbox of Claude Code on macOS lets nothing write to ~/Library/Caches."""
+    caplog.set_level(logging.INFO, logger="gistcut")
+    video, subs = media
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(g, "cache_dir", lambda: locked / "gistcut")
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    locked.chmod(0o555)
+    try:
+        assert _cut(video, subs, tmp_path / "cut.mp4", "--clip", "4.5", "7", "First") == 0
+    finally:
+        locked.chmod(0o755)
+    assert (tmp_path / "cut.mp4").stat().st_size > 1000
+    assert list(temp.iterdir()) == []
+    assert not (locked / "gistcut").exists()
+    assert "Cannot write to" in caplog.text
 
 
 def test_variable_frame_rate(tmp_path):

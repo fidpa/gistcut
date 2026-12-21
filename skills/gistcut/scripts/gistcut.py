@@ -35,7 +35,7 @@ from fractions import Fraction
 from pathlib import Path
 from types import FrameType
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 logger = logging.getLogger("gistcut")
 
@@ -802,6 +802,40 @@ def cache_dir() -> Path:
     return base / "gistcut"
 
 
+def work_folder() -> tempfile.TemporaryDirectory[str]:
+    """Temporary folder for one run, removed when the run ends.
+
+    It lies in the cache folder. Where that cannot be created or written to,
+    as in the sandbox of Claude Code on macOS, it lies in the system's
+    temporary folder (`$TMPDIR`) instead.
+    """
+    cache = cache_dir()
+    try:
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(dir=cache)
+    except OSError:
+        logger.info("Cannot write to %s, working in %s", cache, tempfile.gettempdir())
+        return tempfile.TemporaryDirectory(prefix="gistcut-")
+
+
+def save_text(name: str, text: str) -> Path:
+    """Writes a file to `<cache>/transcripts` and returns its path.
+
+    Where that folder cannot be created or written to, the file goes to a new
+    folder in the system's temporary folder instead.
+    """
+    folder = cache_dir() / "transcripts"
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = folder / name
+        target.write_text(text, encoding="utf-8")
+    except OSError:
+        logger.info("Cannot write to %s, saving in %s", folder, tempfile.gettempdir())
+        target = Path(tempfile.mkdtemp(prefix="gistcut-")) / name
+        target.write_text(text, encoding="utf-8")
+    return target
+
+
 # ===== External programs =====
 
 FFMPEG_HINT = "install ffmpeg (brew install ffmpeg, apt install ffmpeg)"
@@ -1044,11 +1078,7 @@ def run_transcript(args: argparse.Namespace) -> int:
     if len(lines) == 0:
         raise InputError(f"{subs.name} contains no subtitles")
     if args.save:
-        folder = cache_dir() / "transcripts"
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target = folder / f"{subs.stem}.txt"
-        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(target)
+        print(save_text(f"{subs.stem}.txt", "\n".join(lines) + "\n"))
     else:
         for line in lines:
             print(line)
@@ -1076,9 +1106,7 @@ def run_transcribe(args: argparse.Namespace) -> int:
     if args.language == "auto":
         logger.warning("Language detection only hears the first 30 s; name the language if you can")
 
-    cache = cache_dir()
-    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+    with work_folder() as tmp:
         folder = Path(tmp)
         audio = folder / "audio.wav"
         logger.info("Extracting audio stream %d", args.audio_track)
@@ -1217,9 +1245,7 @@ def run_cut(args: argparse.Namespace) -> int:
     expected = total(d)
     captions = not args.no_captions
     planned = [start for start, _end in caption_times(d)] if captions else []
-    cache = cache_dir()
-    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+    with work_folder() as tmp:
         logger.info("Cutting %d clips, %s", len(d), clock(expected))
         result = render(
             ffmpeg, video, clips, d, args.audio_track, Path(tmp), label, source, captions

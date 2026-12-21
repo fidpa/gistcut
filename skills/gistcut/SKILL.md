@@ -77,8 +77,9 @@ The result is `<stem>.vtt` next to the recording, one word per cue.
 python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" transcript "<subtitles>" --save
 ```
 
-The script writes the transcript to its cache folder and prints the path;
-read that file in step 4. Each line covers 60 seconds and starts with
+The script writes the transcript to its cache folder, or to the temporary
+folder where the cache folder is locked (as in a sandbox), and prints the
+path; read that file in step 4. Each line covers 60 seconds and starts with
 `[19:32 t=1172]`: the time as shown in the recording, and `t`, the start in
 whole seconds. On stderr the script names every stretch of more than 90
 seconds without subtitles, and the number of lines and words (a 64 minute talk:

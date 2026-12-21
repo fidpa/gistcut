@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-21
+
+### Fixed
+- **`cut`, `transcribe` and `transcript --save` work in the sandbox of Claude
+  Code on macOS.** The sandbox refuses writes to `~/Library/Caches`, so `cut`
+  stopped at once with "Operation not permitted". Where the cache folder
+  cannot be written to, the script now uses the system's temporary folder
+  (`$TMPDIR`) and says so on stderr
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
@@ -70,5 +79,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generated video, Ruff, `claude plugin validate --strict`, and one version
   in `plugin.json`, the script and this file
 
+[0.2.1]: https://github.com/fidpa/gistcut/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/fidpa/gistcut/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/fidpa/gistcut/releases/tag/v0.1.0

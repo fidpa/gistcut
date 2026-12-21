@@ -11,8 +11,10 @@ Run:
     python3 -m pytest tests -q
 """
 
+import logging
 import math
 import sys
+import tempfile
 from fractions import Fraction
 from pathlib import Path
 
@@ -453,6 +455,49 @@ def test_transcript_save(tmp_path, capsys, monkeypatch):
     assert g.main(["transcript", str(srt), "--save"]) == 0
     saved = Path(capsys.readouterr().out.strip())
     assert saved == tmp_path / "cache" / "transcripts" / "talk.txt"
+    assert saved.read_text(encoding="utf-8").splitlines()[1] == "[03:00 t=180] Then it came out."
+
+
+@pytest.fixture
+def locked_cache(tmp_path, monkeypatch) -> Path:
+    """A cache folder that cannot be created and a temporary folder that can.
+
+    The cache lies below a regular file, so this works for root as well. The
+    sandbox of Claude Code on macOS refuses ~/Library/Caches in the same way,
+    with an OSError.
+    """
+    blocker = tmp_path / "blocker"
+    blocker.write_text("", encoding="utf-8")
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(g, "cache_dir", lambda: blocker / "gistcut")
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    return temp
+
+
+def test_work_folder_in_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "cache_dir", lambda: tmp_path / "cache")
+    with g.work_folder() as tmp:
+        assert Path(tmp).parent == tmp_path / "cache"
+    assert list((tmp_path / "cache").iterdir()) == []
+
+
+def test_work_folder_falls_back_to_temp(locked_cache, caplog):
+    caplog.set_level(logging.INFO, logger="gistcut")
+    with g.work_folder() as tmp:
+        assert Path(tmp).parent == locked_cache
+        (Path(tmp) / "audio.wav").write_bytes(b"x")
+    assert list(locked_cache.iterdir()) == []
+    assert "Cannot write to" in caplog.text
+
+
+def test_transcript_save_falls_back_to_temp(tmp_path, capsys, locked_cache):
+    srt = tmp_path / "talk.srt"
+    srt.write_text(SRT, encoding="utf-8")
+    assert g.main(["transcript", str(srt), "--save"]) == 0
+    saved = Path(capsys.readouterr().out.strip())
+    assert saved.name == "talk.txt"
+    assert saved.parent.parent == locked_cache
     assert saved.read_text(encoding="utf-8").splitlines()[1] == "[03:00 t=180] Then it came out."
 
 
