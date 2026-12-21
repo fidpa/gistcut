@@ -6,7 +6,7 @@ Three subcommands, used by the gistcut skill for Claude Code and usable on their
     transcript SUBS    one line per block of seconds, to read a long recording whole
     transcribe MEDIA   word-level WebVTT from whisper.cpp, for recordings without subtitles
     cut VIDEO          clips snapped to sentence boundaries, joined with crossfades,
-                       one chapter per clip
+                       one chapter and one caption per clip
 
 Only the standard library is used. ffmpeg and ffprobe are needed for `cut` and
 `transcribe`, whisper-cli (whisper.cpp) only for `transcribe`.
@@ -29,12 +29,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from types import FrameType
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 logger = logging.getLogger("gistcut")
 
@@ -45,6 +46,12 @@ WINDOW = 60.0  # how far to look for a sentence boundary
 MIN_LENGTH = 2.0  # shorter clips are an input error
 MAX_TITLE = 120
 GAP = 90  # seconds without subtitles that `transcript` reports
+CAPTION = 5.0  # seconds a caption shows at the start of a clip
+CAPTION_WIDTH = 42  # a longer caption puts the title on a second line
+# tx3g display flags "some samples are forced" and "all samples are forced".
+# QuickTime, Quick Look and VLC show a track with these flags without being
+# asked; ffmpeg writes 0 here and has no option for it.
+CAPTION_FLAGS = 0xC0000000
 TIMEOUT_PROBE = 120
 TIMEOUT_CUT = 7200
 TIMEOUT_TRANSCRIBE = 6 * 3600
@@ -441,6 +448,199 @@ def chapter_metadata(clips: list[Clip], d: list[float], label: str = "from") -> 
     return "\n".join(lines) + "\n"
 
 
+def _escape_caption(value: str) -> str:
+    """Keeps `<b>`, `{\\an8}` and `\\N` in a caption from being read as markup.
+
+    A word joiner (U+2060, not drawn) after `<`, `{` and `\\` breaks the
+    pattern, and the text arrives as written. One inside `-->` keeps a title
+    that looks like an SRT timing line from being read as one.
+    """
+    for char in ("\\", "<", "{"):
+        value = value.replace(char, char + "\u2060")
+    return value.replace("-->", "--\u2060>")
+
+
+def caption_text(c: Clip) -> str:
+    """Caption for a clip: start and end in the original, a dot, the title.
+
+    `07:13`, an en dash (U+2013), `09:40`, a space, a middle dot (U+00B7), a
+    space and the title.
+
+    A caption longer than 42 characters puts the title on a second line.
+    """
+    span = f"{clock(c.start)}\u2013{clock(c.end)}"
+    text = f"{span} \u00b7 {c.title}"
+    if len(text) > CAPTION_WIDTH:
+        text = f"{span}\n{c.title}"
+    return _escape_caption(text)
+
+
+def caption_times(d: list[float], crossfade: float = CROSSFADE) -> list[tuple[float, float]]:
+    """Start and end of every caption in the cut, in seconds.
+
+    The first caption starts at 0, every other one when the crossfade into
+    its clip is over. A caption lasts 5 s, at most to the end of its chapter.
+    """
+    result = []
+    for i, (start, end) in enumerate(chapter_times(d, crossfade)):
+        begin = start if i == 0 else start + crossfade
+        result.append((begin, min(begin + CAPTION, end)))
+    return result
+
+
+def _srt_time(sec: float) -> str:
+    ms = round(sec * 1000)
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def caption_srt(clips: list[Clip], d: list[float]) -> str:
+    """SRT with one caption per clip."""
+    blocks = []
+    for i, (c, (start, end)) in enumerate(zip(clips, caption_times(d), strict=True), 1):
+        blocks.append(f"{i}\n{_srt_time(start)} --> {_srt_time(end)}\n{caption_text(c)}\n")
+    return "\n".join(blocks)
+
+
+# ===== MP4 boxes =====
+
+
+@dataclass
+class Track:
+    """What the check of the cut reads from one `trak` box."""
+
+    number: int  # position among the tracks, the stream index in ffprobe
+    track_id: int
+    handler: bytes  # b"vide", b"soun", b"sbtl" for captions, b"text" for chapters
+    chapters: list[int]  # track IDs this track names as its chapter track
+    flags_at: int | None  # file offset of the tx3g display flags
+
+
+def _boxes(data: bytes, start: int, end: int) -> Iterator[tuple[bytes, int, int]]:
+    """Yields (type, start of the content, end) for each box in data[start:end]."""
+    pos = start
+    while pos + 8 <= end:
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        header = 8
+        if size == 1:
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            return
+        yield bytes(data[pos + 4 : pos + 8]), pos + header, pos + size
+        pos += size
+
+
+def _child(data: bytes, span: tuple[int, int] | None, kind: bytes) -> tuple[int, int] | None:
+    if span is None:
+        return None
+    return next(((s, e) for k, s, e in _boxes(data, *span) if k == kind), None)
+
+
+def tracks(data: bytes, base: int = 0) -> list[Track]:
+    """Reads the tracks of an MP4 from its top-level boxes.
+
+    Only the box structure is followed, so bytes that happen to spell a box
+    type inside the media data do not count.
+
+    Args:
+        data: top-level boxes, at least the whole `moov`.
+        base: file offset of data[0], added to `flags_at`.
+    """
+    moov = _child(data, (0, len(data)), b"moov")
+    if moov is None:
+        return []
+    result = []
+    for kind, start, end in _boxes(data, *moov):
+        if kind != b"trak":
+            continue
+        trak = (start, end)
+        track_id = 0
+        tkhd = _child(data, trak, b"tkhd")
+        if tkhd:
+            at = tkhd[0] + (20 if data[tkhd[0]] == 1 else 12)
+            track_id = int.from_bytes(data[at : at + 4], "big")
+        chap = _child(data, _child(data, trak, b"tref"), b"chap")
+        chapters = []
+        if chap:
+            chapters = [
+                int.from_bytes(data[i : i + 4], "big") for i in range(chap[0], chap[1] - 3, 4)
+            ]
+        mdia = _child(data, trak, b"mdia")
+        hdlr = _child(data, mdia, b"hdlr")
+        handler = bytes(data[hdlr[0] + 8 : hdlr[0] + 12]) if hdlr else b""
+        stsd = _child(data, _child(data, _child(data, mdia, b"minf"), b"stbl"), b"stsd")
+        flags_at = None
+        if stsd:
+            # stsd: version and flags, entry count, then the sample entries;
+            # tx3g: 6 reserved bytes and a data reference index before the flags
+            entry = _child(data, (stsd[0] + 8, stsd[1]), b"tx3g")
+            if entry:
+                flags_at = base + entry[0] + 8
+        result.append(Track(len(result), track_id, handler, chapters, flags_at))
+    return result
+
+
+def read_tracks(path: Path) -> list[Track]:
+    """Reads the tracks of an MP4 file; only its `moov` box is loaded."""
+    with path.open("rb") as f:
+        length = f.seek(0, os.SEEK_END)
+        pos = 0
+        while pos + 8 <= length:
+            f.seek(pos)
+            head = f.read(16)
+            size, kind, header = int.from_bytes(head[:4], "big"), head[4:8], 8
+            if size == 1:
+                size, header = int.from_bytes(head[8:16], "big"), 16
+            elif size == 0:
+                size = length - pos
+            if size < header:
+                break
+            if kind == b"moov":
+                f.seek(pos)
+                return tracks(f.read(size), pos)
+            pos += size
+    return []
+
+
+def _caption_track(path: Path) -> Track:
+    found = [t for t in read_tracks(path) if t.handler == b"sbtl"]
+    if len(found) != 1 or found[0].flags_at is None:
+        raise RunError(f"The cut has {len(found)} caption tracks instead of 1")
+    return found[0]
+
+
+def flag_captions(path: Path) -> None:
+    """Marks the caption track as forced, so that players show it unasked.
+
+    ffmpeg's `forced` disposition only writes a `kind` box that QuickTime,
+    Quick Look and VLC ignore; they read the tx3g display flags. The 4 bytes
+    are written in place, the size of the file stays the same.
+
+    Raises:
+        RunError: if the file has not exactly one caption track.
+    """
+    at = _caption_track(path).flags_at
+    assert at is not None
+    with path.open("r+b") as f:
+        f.seek(at)
+        f.write(CAPTION_FLAGS.to_bytes(4, "big"))
+
+
+def caption_flags(path: Path) -> int:
+    """Display flags of the caption track.
+
+    Raises:
+        RunError: if the file has not exactly one caption track.
+    """
+    at = _caption_track(path).flags_at
+    assert at is not None
+    with path.open("rb") as f:
+        f.seek(at)
+        return int.from_bytes(f.read(4), "big")
+
+
 def transcript_lines(text: str, block: int = 60) -> tuple[list[str], list[str]]:
     """Condenses subtitles to one line per block of seconds.
 
@@ -710,8 +910,15 @@ def render(
     folder: Path,
     label: str = "from",
     source: Source | None = None,
+    captions: bool = True,
 ) -> Path:
-    """Cuts all clips in one ffmpeg run into `out.mp4`."""
+    """Cuts all clips in one ffmpeg run into `out.mp4`.
+
+    The caption track gets the time base 1/1000, because ffmpeg otherwise
+    moves a caption that follows the previous one after more than about
+    36 minutes. The movie time scale 1000 keeps the QuickTime chapter track,
+    which ffmpeg 9.1 leaves out next to a caption track when a chapter is long.
+    """
     meta = folder / "chapters.txt"
     meta.write_text(chapter_metadata(clips, d, label), encoding="utf-8")
     target = folder / "out.mp4"
@@ -719,6 +926,16 @@ def render(
     for c, di in zip(clips, d, strict=True):
         command += ["-ss", f"{c.start:.3f}", "-t", f"{di + 0.1:.3f}", "-i", str(video)]
     command += ["-f", "ffmetadata", "-i", str(meta)]
+    subtitles: list[str] = []
+    if captions:
+        srt = folder / "captions.srt"
+        srt.write_text(caption_srt(clips, d), encoding="utf-8")
+        command += ["-f", "srt", "-i", str(srt)]
+        subtitles = [
+            "-map", f"{len(clips) + 1}:s:0",
+            "-c:s", "mov_text", "-time_base:s", "1:1000",
+            "-disposition:s:0", "default+forced",
+        ]
     command += [
         "-filter_complex",
         filtergraph(
@@ -727,22 +944,37 @@ def render(
             fps=source.fps if source else None,
             video=source.video_index if source else 0,
         ),
-        "-map", "[vout]", "-map", "[aout]",
+        "-map", "[vout]", "-map", "[aout]", *subtitles,
         "-map_chapters", str(len(clips)),
         "-c:v", "libx264", "-crf", "22", "-preset", "veryfast",
         "-c:a", "aac", "-b:a", "128k",
+        "-movie_timescale", "1000",
         "-movflags", "+faststart",
         str(target),
     ]
     execute(command, TIMEOUT_CUT)
+    if captions:
+        flag_captions(target)
     return target
 
 
-def verify(ffprobe: str, path: Path, expected: float, chapters: int) -> None:
-    """Checks picture, sound and chapters of the finished cut.
+def verify(
+    ffprobe: str,
+    path: Path,
+    expected: float,
+    chapters: int,
+    captions: Sequence[float] = (),
+) -> None:
+    """Checks picture, sound, chapters and captions of the finished cut.
+
+    Besides the chapter list that ffprobe reads, the cut has to keep the
+    QuickTime chapter track that Apple's players show. With `captions`, the
+    planned start of each caption, there has to be one caption track, marked
+    as forced, with a caption at each of these times.
 
     Raises:
-        RunError: if a stream is missing or short, or chapters are missing.
+        RunError: if a stream is missing or short, chapters are missing, or
+            the captions do not match the plan.
     """
     done = execute(
         [
@@ -763,6 +995,36 @@ def verify(ffprobe: str, path: Path, expected: float, chapters: int) -> None:
     found = len(data.get("chapters", []))
     if found != chapters:
         raise RunError(f"{found} chapters instead of {chapters} in the cut")
+    found_tracks = read_tracks(path)
+    handlers = {t.track_id: t.handler for t in found_tracks}
+    references = [i for t in found_tracks for i in t.chapters]
+    if chapters and (not references or any(handlers.get(i) != b"text" for i in references)):
+        raise RunError("The cut has no QuickTime chapter track")
+    caption_tracks = [t for t in found_tracks if t.handler == b"sbtl"]
+    if not captions:
+        if caption_tracks:
+            raise RunError("The cut has a caption track that was not asked for")
+        return
+    if caption_flags(path) != CAPTION_FLAGS:
+        raise RunError("The caption track is not marked as forced")
+    done = execute(
+        [
+            ffprobe, "-v", "error", "-select_streams", str(caption_tracks[0].number),
+            "-show_entries", "packet=pts_time,size", "-of", "json", str(path),
+        ],
+        TIMEOUT_PROBE,
+    )
+    # Between two captions ffmpeg writes an empty sample of 2 bytes.
+    starts = [
+        float(p["pts_time"])
+        for p in json.loads(done.stdout).get("packets", [])
+        if int(p.get("size", 0)) > 2
+    ]
+    if len(starts) != len(captions) or any(
+        abs(a - b) > 0.05 for a, b in zip(starts, captions, strict=True)
+    ):
+        shown = ", ".join(f"{s:.2f}" for s in starts)
+        raise RunError(f"Captions at {shown} s instead of {len(captions)} as planned")
 
 
 # ===== Subcommands =====
@@ -953,12 +1215,16 @@ def run_cut(args: argparse.Namespace) -> int:
         raise InputError(f"Every clip starts after the end of the video ({clock(duration)})")
     d = lengths(clips, source.fps)
     expected = total(d)
+    captions = not args.no_captions
+    planned = [start for start, _end in caption_times(d)] if captions else []
     cache = cache_dir()
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         logger.info("Cutting %d clips, %s", len(d), clock(expected))
-        result = render(ffmpeg, video, clips, d, args.audio_track, Path(tmp), label, source)
-        verify(ffprobe, result, expected, len(d))
+        result = render(
+            ffmpeg, video, clips, d, args.audio_track, Path(tmp), label, source, captions
+        )
+        verify(ffprobe, result, expected, len(d), planned)
         place(result, out)
     size = out.stat().st_size / 1024 / 1024
     print(out)
@@ -1018,6 +1284,11 @@ def parser() -> argparse.ArgumentParser:
         default="from",
         metavar="WORD",
         help='word before the original time in chapter titles (default "from")',
+    )
+    c.add_argument(
+        "--no-captions",
+        action="store_true",
+        help="leave out the caption track that names each clip",
     )
     c.add_argument("--dry-run", action="store_true", help="snap and list the chapters only")
     c.add_argument("--force", action="store_true", help="replace an existing output file")

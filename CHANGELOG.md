@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Each clip names itself on screen.** For its first 5 seconds, a caption
+  shows the clip's start and end in the original and its title: `07:13`, an
+  en dash, `09:40`, a middle dot and the title. A caption longer than 42
+  characters puts the title on a second line
+- **QuickTime shows the captions without being asked.** The caption track is
+  a `mov_text` subtitle track marked as default and forced; the script sets
+  the forced flag that QuickTime and VLC read, which ffmpeg does not write
+- **`--no-captions` leaves the caption track out**, for a cut that is passed
+  on without these lines
+- **The check before a cut is placed covers the captions and Apple's chapter
+  track:** one caption track, marked as forced, with a caption at the start of
+  each clip, and the QuickTime chapter track next to the chapter list
+- **Markup in a clip title stays text in the caption.** `<b>`, `{\an8}`, `\N`
+  and a title that looks like an SRT timing line appear as written
+
 ## [0.1.0] - 2026-12-21
 
 ### Added
@@ -52,4 +70,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generated video, Ruff, `claude plugin validate --strict`, and one version
   in `plugin.json`, the script and this file
 
+[0.2.0]: https://github.com/fidpa/gistcut/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/fidpa/gistcut/releases/tag/v0.1.0

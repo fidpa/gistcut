@@ -170,10 +170,14 @@ longer passages.
 The script snaps every clip outward to sentence boundaries (1 s before the
 sentence starts, 1 s after it ends), merges clips that overlap, joins them with
 a 0.5 s crossfade, and adds one chapter per clip titled "Title (from 07:13)",
-with the time in the original (h:mm:ss from one hour on). Before the file is
-placed, ffprobe checks picture, sound and chapters; if anything is off,
-nothing is written and the script exits with 1. Exit 2 means invalid input or
-a missing program. In either case, report the last error line in one sentence.
+with the time in the original (h:mm:ss from one hour on). A caption track
+names each clip for its first 5 seconds with its start and end in the
+original and its title. The track is marked as forced, so QuickTime shows it
+without being asked. If the user wants to pass the cut on without these
+lines, add `--no-captions`. Before the file is placed, the script checks
+picture, sound, chapters and captions; if anything is off, nothing is written
+and the script exits with 1. Exit 2 means invalid input or a missing program.
+In either case, report the last error line in one sentence.
 
 `--dry-run` snaps and lists the chapters without ffmpeg.
 
@@ -182,9 +186,9 @@ a missing program. In either case, report the last error line in one sentence.
 Fill a column "in cut" in the Highlights table from the script's output
 (`in cut from 05:12 | original from 1:02:39 | Title`), and add a line below the
 table: `Cut: <file name> (<date>, <N> clips, <duration>)`. In the chat, give the
-path, duration and chapters. QuickTime and IINA show the chapters; the Files
-app and Quick Look on iPhone and iPad have not been tested, which is why the
-"in cut" column exists.
+path, duration and chapters. QuickTime and IINA show the chapters, and
+QuickTime shows the captions; the Files app and Quick Look on iPhone and iPad
+have not been tested, which is why the "in cut" column exists.
 
 If the user mentions that the recording is under a license such as Creative
 Commons, remind them that sharing the cut usually requires credit and a note

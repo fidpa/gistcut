@@ -13,7 +13,8 @@ plugin for Claude Code: Claude reads the whole transcript, writes a summary
 with timestamps you can check, suggests the passages worth watching, and cuts
 the ones you tick into one MP4. Clips start and end at sentence boundaries,
 are joined with a short crossfade, and each becomes a chapter that names its
-time in the original.
+time in the original. For the first seconds of each clip, a caption shows the
+same.
 
 ```
 in cut from 00:00 | original from 07:13 | The floor plan with the wrong square metres
@@ -157,8 +158,8 @@ options:
 
 ```
 usage: gistcut.py cut [-h] --subs FILE --clip FROM TO TITLE --out FILE
-                      [--audio-track N] [--from-label WORD] [--dry-run]
-                      [--force]
+                      [--audio-track N] [--from-label WORD] [--no-captions]
+                      [--dry-run] [--force]
                       video
 
 positional arguments:
@@ -172,6 +173,7 @@ options:
   --audio-track N       audio stream, from 0 (default 0)
   --from-label WORD     word before the original time in chapter titles
                         (default "from")
+  --no-captions         leave out the caption track that names each clip
   --dry-run             snap and list the chapters only
   --force               replace an existing output file
 ```
@@ -197,19 +199,30 @@ or a missing program, 130 interrupted. The model file for `--model` ends in
   Only the chosen clips are encoded, which is why the cut above took seconds.
 - **Chapters.** One per clip, titled "Title (from 07:13)" with the time in the
   original, as h:mm:ss from one hour on.
+- **Captions.** A subtitle track (`mov_text`) names each clip for its first
+  5 seconds, after the crossfade, with its start and end in the original and
+  its title: `07:13`, an en dash, `09:40 · Title`. If that is longer than 42
+  characters, the title goes on a second line; nothing is shortened. The track is marked as default and as forced,
+  so players that read these marks show it without being asked. ffmpeg cannot
+  write the forced mark that Apple's players read, so the script sets it in
+  the finished file. Markup in a title, such as `<b>`, is shown as written.
+  `--no-captions` leaves the track out.
 - **Checked before it is placed.** ffprobe has to find one video and one audio
-  stream of the expected length and one chapter per clip. Otherwise the run
-  ends with exit code 1 and the output file is not written. What the script
-  writes where is listed in [SECURITY.md](SECURITY.md).
+  stream of the expected length and one chapter per clip. The chapter track
+  that Apple's players read has to be there as well, and so does the caption
+  track: marked as forced, with one caption at the start of each clip.
+  Otherwise the run ends with exit code 1 and the output file is not written.
+  What the script writes where is listed in [SECURITY.md](SECURITY.md).
 
 ## What gistcut is not
 
 - **Not a downloader.** It works on files you already have. Where a recording
   comes from, and whether you may cut and share it, is up to you.
 - **Not tested on Windows.** CI runs on Ubuntu and macOS.
-- **Not a video editor.** It cuts, crossfades, adds chapters and re-encodes
-  with the settings above, keeping one audio track. There are no titles or
-  overlays in the picture.
+- **Not a video editor.** It cuts, crossfades, adds chapters and captions and
+  re-encodes with the settings above, keeping one audio track. Nothing is
+  drawn into the picture; the caption that names each clip is a separate
+  track.
 
 Known limits:
 
@@ -228,6 +241,12 @@ Known limits:
 - QuickTime and IINA show the chapters. The Files app and Quick Look on iPhone
   and iPad are untested, which is why the summary lists the time of each
   passage in the cut.
+- QuickTime on the Mac shows the captions without being asked, and so does
+  AVFoundation, the framework below QuickTime and Quick Look. VLC reads the
+  same forced mark. Players that ignore it, and players set to never show
+  subtitles, show the captions only when you switch them on. Whether a player
+  lets you switch them off depends on the player; for a cut without them, use
+  `--no-captions`.
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 

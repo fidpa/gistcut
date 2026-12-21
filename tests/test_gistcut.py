@@ -1,5 +1,6 @@
 """Unit tests for gistcut.py: reading subtitles, sentence bounds, snapping,
-merging, the filter graph, chapters, the condensed transcript and input checks.
+merging, the filter graph, chapters, captions and the MP4 box reader, the
+condensed transcript and input checks.
 
 The rolling-caption sample below is written for these tests. It keeps the
 shapes that broke a naive reader before: a cue that starts with a line made of
@@ -536,3 +537,118 @@ def test_language_rejected(value):
 def test_home_of_unknown_user_is_input_error():
     with pytest.raises(g.InputError):
         g.existing_file("~nobody-gistcut-test/x.vtt")
+
+
+# ===== Captions =====
+
+DASH, DOT, JOINER = "\u2013", "\u00b7", "\u2060"
+
+
+def test_caption_text_short():
+    assert g.caption_text(g.Clip(433.2, 580.9, "Title")) == f"07:13{DASH}09:40 {DOT} Title"
+
+
+def test_caption_text_from_one_hour():
+    assert g.caption_text(g.Clip(3590.0, 3730.0, "X")) == f"59:50{DASH}1:02:10 {DOT} X"
+
+
+def test_caption_up_to_42_characters_on_one_line():
+    title = "t" * 28  # 14 characters of times and dot before it
+    assert g.caption_text(g.Clip(433.2, 580.9, title)) == f"07:13{DASH}09:40 {DOT} {title}"
+    longer = "A title that is too long for one line, kept whole " * 2
+    text = g.caption_text(g.Clip(433.2, 580.9, longer.strip()))
+    assert text == f"07:13{DASH}09:40\n{longer.strip()}"
+
+
+def test_caption_markup_kept_as_text():
+    title = "<b>x</b> {\\an8} a\\Nb"
+    text = g.caption_text(g.Clip(0.0, 10.0, title))
+    assert f"<{JOINER}b>x<{JOINER}/b> {{{JOINER}\\{JOINER}an8}} a\\{JOINER}Nb" in text
+    assert text.replace(JOINER, "") == f"00:00{DASH}00:10 {DOT} {title}"
+
+
+def test_caption_timing_line_in_title_is_broken():
+    text = g.caption_text(g.Clip(0.0, 10.0, "00:00:01,000 --> 00:00:09,000"))
+    assert "-->" not in text
+    assert text.replace(JOINER, "").endswith("00:00:01,000 --> 00:00:09,000")
+
+
+def test_caption_times():
+    # chapters (0, 9.5), (9.5, 29), (29, 34); the last caption is cut at 34
+    assert g.caption_times([10.0, 20.0, 5.0]) == [(0.0, 5.0), (10.0, 15.0), (29.5, 34.0)]
+
+
+def test_caption_times_shortest_clips():
+    # chapters (0, 1.5), (1.5, 3), (3, 5): about 1 s of caption after the crossfade
+    assert g.caption_times([2.0, 2.0, 2.0]) == [(0.0, 1.5), (2.0, 3.0), (3.5, 5.0)]
+
+
+def test_caption_srt():
+    clips = [g.Clip(3.0, 9.0, "First"), g.Clip(3723.4567, 3743.0, "Second")]
+    assert g.caption_srt(clips, [6.0, 20.0]) == (
+        f"1\n00:00:00,000 --> 00:00:05,000\n00:03{DASH}00:09 {DOT} First\n\n"
+        f"2\n00:00:06,000 --> 00:00:11,000\n1:02:03{DASH}1:02:23 {DOT} Second\n"
+    )
+
+
+def test_srt_time():
+    assert g._srt_time(3723.4567) == "01:02:03,457"
+
+
+def _box(kind: bytes, payload: bytes) -> bytes:
+    return (8 + len(payload)).to_bytes(4, "big") + kind + payload
+
+
+def _trak(track_id: int, handler: bytes, entry: bytes = b"", chapter: int = 0) -> bytes:
+    tkhd = _box(b"tkhd", bytes(12) + track_id.to_bytes(4, "big") + bytes(64))
+    tref = _box(b"tref", _box(b"chap", chapter.to_bytes(4, "big"))) if chapter else b""
+    hdlr = _box(b"hdlr", bytes(8) + handler + bytes(13))
+    stsd = _box(b"stsd", bytes(4) + (1).to_bytes(4, "big") + entry)
+    minf = _box(b"minf", _box(b"stbl", stsd))
+    return _box(b"trak", tkhd + tref + _box(b"mdia", hdlr + minf))
+
+
+def _movie() -> bytes:
+    """mdat with the bytes `tx3g` in it, then moov with picture, captions and chapters."""
+    tx3g = _box(b"tx3g", bytes(6) + b"\x00\x01" + b"FLAG" + bytes(30))
+    moov = _box(
+        b"moov",
+        _box(b"mvhd", bytes(100))
+        + _trak(1, b"vide", _box(b"avc1", bytes(8)), chapter=3)
+        + _trak(2, b"sbtl", tx3g)
+        + _trak(3, b"text", _box(b"text", bytes(8))),
+    )
+    return _box(b"ftyp", b"isom") + _box(b"mdat", b"....tx3g" + bytes(16) + b"FLAG") + moov
+
+
+def test_tracks_follow_the_box_structure():
+    data = _movie()
+    found = g.tracks(data)
+    assert [(t.number, t.track_id, t.handler) for t in found] == [
+        (0, 1, b"vide"), (1, 2, b"sbtl"), (2, 3, b"text"),
+    ]
+    assert found[0].chapters == [3]
+    assert [t.flags_at is not None for t in found] == [False, True, False]
+    at = found[1].flags_at
+    assert at is not None and at > data.index(b"moov")
+    assert data[at : at + 4] == b"FLAG"
+
+
+def test_flag_captions_in_place(tmp_path):
+    path = tmp_path / "cut.mp4"
+    data = _movie()
+    path.write_bytes(data)
+    g.flag_captions(path)
+    changed = path.read_bytes()
+    assert len(changed) == len(data)
+    assert g.caption_flags(path) == 0xC0000000
+    assert changed.count(b"FLAG") == 1  # the bytes in mdat stay
+    assert changed.replace(b"\xc0\x00\x00\x00", b"FLAG", 1) == data
+
+
+def test_flag_captions_needs_one_caption_track(tmp_path):
+    path = tmp_path / "cut.mp4"
+    path.write_bytes(_box(b"ftyp", b"isom") + _box(b"moov", _trak(1, b"vide")))
+    with pytest.raises(g.RunError):
+        g.flag_captions(path)
+    assert g.read_tracks(tmp_path / "cut.mp4")[0].handler == b"vide"

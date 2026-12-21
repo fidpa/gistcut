@@ -5,8 +5,10 @@ long with two audio streams: stream 0 is silent, stream 1 a 880 Hz tone, so
 the loudness of the cut shows which stream was used. The subtitles have one
 sentence every 2 s. Further sources reproduce what broke the first version:
 a variable frame rate, sound shorter than the picture, odd frame sizes, an
-audio file with a cover image. The tests skip themselves when ffmpeg or
-ffprobe is missing, and use a temporary cache folder.
+audio file with a cover image. The caption tests read what a player gets:
+the packets of the caption track, their text and the forced flag. The tests
+skip themselves when ffmpeg or ffprobe is missing, and use a temporary cache
+folder.
 """
 
 import json
@@ -138,11 +140,105 @@ def test_verify_rejects_wrong_length(media, tmp_path):
     video, subs = media
     out = tmp_path / "cut.mp4"
     assert _cut(video, subs, out, "--clip", "4.5", "7", "First") == 0
-    g.verify(shutil.which("ffprobe"), out, 6.0, 1)
+    g.verify(shutil.which("ffprobe"), out, 6.0, 1, [0.0])
     with pytest.raises(g.RunError):
-        g.verify(shutil.which("ffprobe"), out, 6.5, 1)
+        g.verify(shutil.which("ffprobe"), out, 6.5, 1, [0.0])
     with pytest.raises(g.RunError):
-        g.verify(shutil.which("ffprobe"), out, 6.0, 2)
+        g.verify(shutil.which("ffprobe"), out, 6.0, 2, [0.0])
+
+
+def _caption_streams(path: Path) -> list[int]:
+    """Stream index of each caption track. The chapter track is not one, though
+    ffprobe may call it a subtitle stream, so the handler decides."""
+    return [t.number for t in g.read_tracks(path) if t.handler == b"sbtl"]
+
+
+def _packets(path: Path, stream: int) -> list[tuple[float, int]]:
+    """Start and size of every packet in a stream."""
+    done = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", str(stream),
+            "-show_entries", "packet=pts_time,size", "-of", "json", str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [(float(p["pts_time"]), int(p["size"])) for p in json.loads(done.stdout)["packets"]]
+
+
+def _caption_text(path: Path, stream: int) -> str:
+    """Text of all captions as stored in the file, joined without separator."""
+    done = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path),
+         "-map", f"0:{stream}", "-c:s", "text", "-f", "rawvideo", "-"],
+        check=True,
+        capture_output=True,
+    )
+    return done.stdout.decode("utf-8")
+
+
+def _codec(path: Path, stream: int) -> str:
+    done = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", str(stream),
+         "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return done.stdout.strip()
+
+
+def test_cut_has_forced_captions(media, tmp_path):
+    video, subs = media
+    out = tmp_path / "cut.mp4"
+    code = _cut(
+        video, subs, out, "--clip", "4.5", "7", "First", "--clip", "13", "15", "<b>Bold</b>"
+    )
+    assert code == 0
+    [stream] = _caption_streams(out)
+    assert _codec(out, stream) == "mov_text"
+    assert g.caption_flags(out) == 0xC0000000
+    starts = [t for t, size in _packets(out, stream) if size > 2]
+    assert starts == pytest.approx([0.0, 6.0], abs=0.05)  # second after the crossfade
+    text = _caption_text(out, stream)
+    assert text.startswith("00:03\u201300:09 \u00b7 First")
+    assert text.replace("\u2060", "").endswith("00:11\u201300:17 \u00b7 <b>Bold</b>")
+    handlers = {t.track_id: t.handler for t in g.read_tracks(out)}
+    references = [i for t in g.read_tracks(out) for i in t.chapters]
+    assert references and all(handlers[i] == b"text" for i in references)
+
+
+def test_no_captions(media, tmp_path):
+    video, subs = media
+    out = tmp_path / "cut.mp4"
+    assert _cut(video, subs, out, "--clip", "4.5", "7", "First", "--no-captions") == 0
+    assert _caption_streams(out) == []
+    assert [c["tags"]["title"] for c in _probe(out)["chapters"]] == ["First (from 00:03)"]
+    with pytest.raises(g.RunError):
+        g.verify(shutil.which("ffprobe"), out, 6.0, 1, [0.0])
+
+
+def test_verify_rejects_captions_that_differ(media, tmp_path):
+    video, subs = media
+    out = tmp_path / "cut.mp4"
+    assert _cut(video, subs, out, "--clip", "4.5", "7", "A", "--clip", "13", "15", "B") == 0
+    ffprobe = shutil.which("ffprobe")
+    g.verify(ffprobe, out, 11.5, 2, [0.0, 6.0])
+    with pytest.raises(g.RunError):
+        g.verify(ffprobe, out, 11.5, 2)  # a caption track nobody asked for
+    with pytest.raises(g.RunError):
+        g.verify(ffprobe, out, 11.5, 2, [0.0])  # one caption too many
+    with pytest.raises(g.RunError):
+        g.verify(ffprobe, out, 11.5, 2, [0.0, 5.5])  # at another time
+    [stream] = _caption_streams(out)
+    at = g.read_tracks(out)[stream].flags_at
+    assert at is not None
+    with out.open("r+b") as f:
+        f.seek(at)
+        f.write(bytes(4))  # the flags as ffmpeg writes them
+    with pytest.raises(g.RunError):
+        g.verify(ffprobe, out, 11.5, 2, [0.0, 6.0])
 
 
 def test_audio_track_out_of_range(media, tmp_path):

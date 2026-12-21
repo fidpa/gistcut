@@ -14,7 +14,8 @@ days.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
+| 0.2.x   | :white_check_mark: |
+| 0.1.x   | :x:                |
 
 ## Security Model
 
@@ -26,7 +27,7 @@ files listed below.
 |---|---|---|
 | the cut | the path given with `--out` | `cut`, only after ffprobe checked it |
 | the transcript | `--out`, or `<media stem>.vtt` next to the media | `transcribe` |
-| working files (extracted audio, chapter list, unchecked cut) | a temporary folder under `~/Library/Caches/gistcut` on macOS, `${XDG_CACHE_HOME:-~/.cache}/gistcut` elsewhere | removed when the run ends, on errors and on SIGTERM or SIGHUP; a `kill -9` leaves it behind |
+| working files (extracted audio, chapter list, caption list, unchecked cut) | a temporary folder under `~/Library/Caches/gistcut` on macOS, `${XDG_CACHE_HOME:-~/.cache}/gistcut` elsewhere | removed when the run ends, on errors and on SIGTERM or SIGHUP; a `kill -9` leaves it behind |
 | the condensed transcript | `transcripts/<subtitles stem>.txt` in the same cache folder | `transcript --save`; kept until you delete it, replaced without asking by the next run on subtitles with the same name |
 
 An existing `--out` file is never replaced without `--force`, and `--out` may
@@ -37,8 +38,8 @@ target first and then renamed.
 **External programs.** The script starts them with an argument list, never
 through a shell, and passes file names as absolute paths, so neither a file
 name nor a clip title can become a command or an option. Clip titles go into
-an ffmpeg metadata file; characters with a meaning there are escaped, control
-characters are rejected. Whoever can put another `ffmpeg`, `ffprobe` or
+an ffmpeg metadata file and a subtitle file; characters with a meaning there
+are escaped, control characters are rejected. Whoever can put another `ffmpeg`, `ffprobe` or
 `whisper-cli` earlier on your `PATH` decides what runs.
 
 **The skill in Claude Code** lists this script and the Read tool under
