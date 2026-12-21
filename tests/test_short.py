@@ -315,6 +315,67 @@ def test_short_dry_run_lists_the_clips_from_the_summary(tmp_path, capsys):
     ]
 
 
+def test_dry_run_names_unsure_words_but_not_corrected_ones(tmp_path, capsys, caplog):
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x")
+    words = [("One", 0.9), (" tow", 0.2), (" three", 0.45), (" four.", 0.9), (" five", 0.1)]
+    subs = tmp_path / "v.json"
+    subs.write_text(json.dumps({"language": "en", "segments": [{
+        "start": 1.0, "end": 6.0, "text": "One tow three four. five",
+        "words": [
+            {"word": w, "start": 1.0 + i, "end": 1.5 + i, "probability": p} for i, (w, p) in enumerate(words)
+        ],
+    }]}), encoding="utf-8")
+    fixes = tmp_path / "fixes.txt"
+    fixes.write_text("2 tow -> two\n5 five -> 5\n", encoding="utf-8")
+    command = [
+        "short", str(video), "--subs", str(subs), "--out", str(tmp_path / "s.mp4"),
+        "--clip", "1", "4.8", "All", "--dry-run",
+    ]
+    assert g.main(command) == 0
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "unsure in short at 1.0 s | original 2.00 | tow | probability 0.20",
+        "unsure in short at 2.0 s | original 3.00 | three | probability 0.45",
+        "2 unsure words (probability below 0.5)",
+        "Total 3.8 s, 1 clips (dry run)",
+    ]
+    caplog.set_level("INFO")
+    assert g.main([*command, "--corrections", str(fixes)]) == 0
+    assert "1 unsure words (probability below 0.5)" in capsys.readouterr().out
+    assert "1 of 2 corrections are in the clips" in caplog.text
+    fixes.write_text("2 twoo -> two\n", encoding="utf-8")
+    assert g.main([*command, "--corrections", str(fixes)]) == 2
+    assert '"twoo"' in caplog.text
+
+
+@needs_libass
+def test_corrections_reach_the_picture_and_a_missing_font_is_named(call, tmp_path, capsys, monkeypatch, caplog):
+    monkeypatch.setenv("GISTCUT_FFMPEG", FFMPEG)
+    video, subs = call
+    fixes = tmp_path / "fixes.txt"
+    fixes.write_text("0.5 Hello -> Goodbye\n", encoding="utf-8")
+    written = []
+    real = g.ass_document
+    monkeypatch.setattr(g, "ass_document", lambda *a, **k: written.append(real(*a, **k)) or written[-1])
+    code = g.main([
+        "short", str(video), "--subs", str(subs), "--out", str(tmp_path / "s.mp4"),
+        "--clip", "0.5", "3.5", "First", "--corrections", str(fixes), "--font", "No Such Font",
+    ])
+    assert code == 0
+    assert "Goodbye there," in written[-1] and "Hello" not in written[-1]
+    assert written[-1].count("No Such Font") == 5  # every style
+    assert 'Font "No Such Font" not found' in caplog.text
+
+
+@needs_libass
+def test_an_installed_font_gives_no_warning(tmp_path, monkeypatch, caplog):
+    g.check_font(FFMPEG, "No Such Font", tmp_path)
+    drawn = caplog.text.split("drawn in ")[1].split(";")[0]
+    caplog.clear()
+    g.check_font(FFMPEG, drawn.split("-")[0], tmp_path)  # the font it fell back to exists
+    assert caplog.text == ""
+
+
 @pytest.mark.parametrize(
     ("extra", "message"),
     [
@@ -325,6 +386,8 @@ def test_short_dry_run_lists_the_clips_from_the_summary(tmp_path, capsys):
         (["--clip", "1", "3", "A", "--background", "grey"], "--background"),
         (["--clip", "1", "3", "A", "--footer", "x" * 61], "--footer"),
         (["--clip", "1", "3", "A", "--image", "missing.png"], "missing.png"),
+        (["--clip", "1", "3", "A", "--corrections", "missing.txt"], "missing.txt"),
+        (["--clip", "1", "3", "A", "--font", "Arial, Helvetica"], "--font"),
     ],
 )
 def test_short_input_errors(tmp_path, caplog, extra, message):

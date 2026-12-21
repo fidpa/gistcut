@@ -14,8 +14,8 @@ days.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.6.x   | :white_check_mark: |
-| < 0.6   | :x:                |
+| 0.7.x   | :white_check_mark: |
+| < 0.7   | :x:                |
 
 ## Security Model
 
@@ -35,7 +35,7 @@ writes the files listed below.
 
 An existing `--out` file of a cut or a short, or with `--split` any of the clip
 files, is never replaced without `--force`, and none of them may be one of the
-input files (video, subtitles, the `--clips` file). The new file appears in one step once it is
+input files (video, subtitles, the `--clips` and `--corrections` files). The new file appears in one step once it is
 complete; across volumes it is copied to a hidden `.part` file next to the
 target first and then renamed.
 
@@ -47,7 +47,8 @@ files, and so does the text of the subtitles; characters with a meaning there
 are escaped. Control characters are rejected in titles and removed from
 subtitles. A short draws its title, tagline, labels, footer and subtitles from
 an ASS file; there `{` and `}` become their full-width forms and `\` is followed by
-an invisible word joiner, so no text can become a drawing command. ffmpeg
+an invisible word joiner, so no text can become a drawing command. `--font`
+takes no comma and no control character, so it stays one field there. ffmpeg
 runs in the working folder for a short and names that file without a path,
 so no path has to pass through the filter syntax. The still picture of
 `--image` is only read, and only files ending in `.png`, `.jpg`, `.jpeg` or

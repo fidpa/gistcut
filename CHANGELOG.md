@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-21
+
+### Added
+- **Transcripts of openai-whisper and faster-whisper are read directly.**
+  `transcript`, `cut` and `short` take a `.json` file with `segments` and
+  `words` wherever they take subtitles, with the time of every word and the
+  language. Without word times the times of the segments are used, with a
+  warning. `inspect` lists such a file next to the recording
+- **`short --corrections` replaces misheard words in the burned-in subtitles**
+  and leaves the transcript as it is. One line per correction, such as
+  `76.5 pair ish -> parish`, in a file of its own or in a
+  `gistcut-corrections` block of the summary. A correction that fits nowhere
+  ends the run with exit code 2
+- **`short --dry-run` lists the words whisper was unsure about** in the chosen
+  clips, with their time in the recording, if the transcript is a `.json` file
+  with probabilities
+- **`short --font` chooses the font**, and a warning names the font that is
+  drawn when the chosen one or Arial is not installed. Until now libass took
+  another font without a word
+- **The skill corrects misheard words of a short** and shows the corrections
+  together with the passages
+
+### Changed
+- **A `--clips` file that is not UTF-8 is read as Windows-1252** with a
+  warning, like subtitles, instead of ending in a traceback
+
 ## [0.6.0] - 2026-12-21
 
 ### Added
@@ -170,6 +196,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generated video, Ruff, `claude plugin validate --strict`, and one version
   in `plugin.json`, the script and this file
 
+[0.7.0]: https://github.com/fidpa/gistcut/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/fidpa/gistcut/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/fidpa/gistcut/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/fidpa/gistcut/compare/v0.3.0...v0.4.0

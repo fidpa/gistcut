@@ -30,6 +30,7 @@ change these characters. Clip titles do not go on the command line but into
 the summary file (step 8), so they may contain any character except a line
 break. The title, tagline and labels of a short (step 10) do go on the command
 line, in double quotes; leave `"`, `$`, backticks and `\` out of them.
+Corrections (step 10) go into the summary file as well.
 
 This skill does not download anything. If the user gives a URL, say that gistcut
 works on files they already have, and stop.
@@ -46,7 +47,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" inspect "<video or audio file>"
 
 It prints the duration, whether there is a picture, every audio track with
 its index and language tag, and the subtitle files next to the recording whose
-name starts with the recording's name (`talk.vtt`, `talk.en.srt`).
+name starts with the recording's name (`talk.vtt`, `talk.en.srt`). A
+`talk.json` in that list is a transcript of openai-whisper or faster-whisper;
+use it like any other subtitle file. It usually has a time for every word, like
+the result of `transcribe`; the script warns if it does not.
 
 - **Several subtitle files**: ask which one to use, and recommend the one in
   the spoken language, because cuts snap to its sentence boundaries.
@@ -256,7 +260,7 @@ first seconds whether to keep watching. Each passage is a complete thought.
 The order is free; the short keeps the order you write. Prefer two to five
 passages. Start a passage at a sentence start or an `@` mark, 0.1 s before
 it; end it 0.15 s after the end of a sentence or part, but before the next
-word starts. Misheard words end up in the picture: name any you notice.
+word starts.
 
 **Look at the picture.** For a time inside the first passage:
 
@@ -311,7 +315,38 @@ Write the passages into `<stem>.gist.md`, in a section **Short** with a table
 (from, to, the words, length) and below it a code block marked
 `gistcut-short`, one passage per line as start, end and title, times in
 seconds with two decimals. `cut` does not read this block, and `short` reads
-only this one. Then check the layout:
+only this one.
+
+**Correct misheard words**, because they end up in the picture. List the words
+in the passages that whisper was unsure about; do this every time, it takes no
+ffmpeg and less than a second:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" short "<video>" --subs "<subtitles>" --clips "<folder of the video>/<stem>.gist.md" --out "<folder of the video>/<stem>-short.mp4" --dry-run
+```
+
+Only a `.json` transcript has such a list (`unsure in short at 12.3 s |
+original 88.75 | pair | probability 0.31`). Whatever it says, read every passage
+yourself as well, because a word can be wrong with a high probability. Write
+what you would change into `<stem>.gist.md` as a code block marked
+`gistcut-corrections`, one per line: the time in the recording, the words as
+in the transcript, ` -> `, and the right words.
+
+````markdown
+```gistcut-corrections
+76.5 pair ish -> parish
+```
+````
+
+Correct only what was misheard, never what the speaker said wrong, and list
+the corrections for the user together with the passages. Names and numbers you
+cannot settle from the recording: ask. If there is such a block, add
+`--corrections "<folder of the video>/<stem>.gist.md"` to the calls below; if
+there is none, leave the option out, because the script stops without the block.
+It also stops with exit 2 if a correction fits nowhere, and names the closest
+place if there is one; fix the line.
+
+**Check the layout:**
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/gistcut.py" short "<video>" --subs "<subtitles>" --clips "<folder of the video>/<stem>.gist.md" --out "<folder of the video>/<stem>-short.mp4" --audio-track <n> --region <x> <y> <w> <h> --label "<name>" --title "<title>" --preview
@@ -326,6 +361,9 @@ ask with `AskUserQuestion` whether to cut it ("Cut it (Recommended)", "Change
 the passages", "Change the layout"). Then run the same call without
 `--preview`, with `run_in_background`; it takes seconds. If the output file
 exists, the script stops with exit 2; ask before adding `--force`.
+
+If the script warns that a font was not found, name the font it used instead
+and offer `--font "<name>"` with one the user has installed.
 
 Exit 2 with "no subtitles filter" means the ffmpeg lacks libass. Pass on the
 hint from the message: on macOS `brew install ffmpeg-full`, and

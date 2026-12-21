@@ -11,6 +11,7 @@ Run:
     python3 -m pytest tests -q
 """
 
+import json
 import logging
 import math
 import sys
@@ -873,6 +874,158 @@ def test_cut_and_short_read_their_own_blocks():
     assert g.clip_lines(text, markdown=True, block="gistcut-short") == [["9", "10", "Short"]]
     with pytest.raises(g.InputError, match="no ```gistcut-short block"):
         g.clip_lines("```gistcut\n4 7 Cut\n```\n", markdown=True, block="gistcut-short")
+
+
+# ===== Whisper transcripts in JSON =====
+
+
+def _heard(word: str, start: float, end: float, probability: float | None = None) -> dict:
+    entry = {"word": word, "start": start, "end": end}
+    return entry if probability is None else {**entry, "probability": probability}
+
+
+def _transcript() -> dict:
+    """The form of openai-whisper and faster-whisper: a space before every word but the first."""
+    return {
+        "language": "de",
+        "segments": [
+            {
+                "start": 1.0, "end": 2.6, "text": " Ja, es sind 10.000 Leute.",
+                "words": [
+                    _heard("Ja,", 1.0, 1.2, 0.9), _heard(" es", 1.3, 1.4, 0.8), _heard(" sind", 1.4, 1.6, 0.3),
+                    _heard(" 10", 1.6, 1.8, 0.9), _heard(".000", 1.8, 2.0, 0.4), _heard(" Leute.", 2.1, 2.6, 0.95),
+                ],
+            },
+            {
+                "start": 3.0, "end": 3.5, "text": "Gut <so> & {fertig}.",
+                "words": [_heard("Gut", 3.0, 3.2, 1), _heard(" <so>", 3.2, 3.3), _heard(" &", 3.3, 3.4),
+                          _heard(" {\\b1}.", 3.4, 3.5)],
+            },
+        ],
+    }
+
+
+def _json(folder: Path, data: object, name: str = "talk.json") -> Path:
+    path = folder / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_whisper_json_reads_like_a_vtt_with_word_cues(tmp_path):
+    text, heard = g.read_transcript(_json(tmp_path, _transcript()))
+    assert [(h.text, h.start, h.end, h.probability) for h in heard][:5] == [
+        ("Ja,", 1.0, 1.2, 0.9), ("es", 1.3, 1.4, 0.8), ("sind", 1.4, 1.6, 0.3),
+        ("10.000", 1.6, 2.0, 0.4), ("Leute.", 2.1, 2.6, 0.95),
+    ]
+    assert g.spoken_items(text) == [(h.start, h.end, h.text) for h in heard]
+    assert [h.text for h in heard][-3:] == ["<so>", "&", "{\\b1}."]  # nothing read as markup
+    assert g.subtitle_language(text, "talk") == "deu"
+    assert g.word_edges(text)[0]  # word times, so neighbouring sentences are silent
+    assert not g.is_rolling(text)
+
+
+def test_whisper_words_without_leading_spaces_stay_apart():
+    segments = [{"start": 0, "end": 1, "text": "a b", "words": [_heard("a", 0, 0.4), {"word": "b"}]}]
+    assert [(h.text, h.start, h.end) for h in g.heard_words(segments)] == [("a", 0.0, 0.4), ("b", 0.4, 0.4)]
+
+
+def test_whisper_json_without_word_times_uses_the_segments(tmp_path, caplog):
+    data = _transcript()
+    for s in data["segments"]:
+        del s["words"]
+    text, heard = g.read_transcript(_json(tmp_path, data))
+    assert "no word times" in caplog.text
+    assert (heard[0].start, heard[0].end, heard[0].text) == (1.0, 2.6, "Ja, es sind 10.000 Leute.")
+    assert g.sentence_lines(text)[0].startswith("[00:01] 1.00-2.60 Ja,")
+
+
+@pytest.mark.parametrize("content", ["{", "[]", '{"title": "x"}', '{"segments": [1]}', '{"segments": []}'])
+def test_other_json_is_an_input_error(tmp_path, caplog, content):
+    path = tmp_path / "talk.info.json"
+    path.write_text(content, encoding="utf-8")
+    assert g.main(["transcript", str(path)]) == 2
+    assert "talk.info.json" in caplog.text
+    assert not g.is_transcript(path)
+
+
+def test_subtitles_next_to_the_recording_include_transcripts_only(tmp_path):
+    _json(tmp_path, _transcript())
+    _json(tmp_path, {"title": "x"}, "talk.info.json")
+    (tmp_path / "talk.srt").write_text("", encoding="utf-8")
+    assert [p.name for p in g.subtitles_next_to(tmp_path / "talk.mp4")] == ["talk.json", "talk.srt"]
+
+
+# ===== Corrections =====
+
+
+def test_correction_lines():
+    text = "# misheard\n[01:16] pair ish -> parish\n80.5\tso  -> so, so\n"
+    assert g.correction_lines(text) == [
+        g.Correction(76.0, "pair ish", "parish"), g.Correction(80.5, "so", "so, so"),
+    ]
+    block = "```gistcut-short\n1 2 A\n```\n```gistcut-corrections\n3 a -> b\n```\n"
+    assert g.correction_lines(block, markdown=True) == [g.Correction(3.0, "a", "b")]
+    for bad in ("3 a b", "3", "3 a ->", "3 -> b"):
+        with pytest.raises(g.InputError, match="TIME WRONG -> RIGHT"):
+            g.correction_lines(bad)
+    with pytest.raises(g.InputError, match="no ```gistcut-corrections block"):
+        g.correction_lines("text", markdown=True)
+
+
+def _spoken(text: str, start: float = 0.0) -> list:
+    return [(start + i, start + i + 0.5, w) for i, w in enumerate(text.split())]
+
+
+def test_correct_keeps_times_and_punctuation():
+    words = _spoken('The "pasture, spoke well.')
+    done, spans = g.correct(words, [g.Correction(1.0, "pasture", "pastor")])
+    assert done == [(0.0, 0.5, "The"), (1.0, 1.5, '"pastor,'), (2.0, 2.5, "spoke"), (3.0, 3.5, "well.")]
+    assert spans == [(1.0, 1.0)]
+    done, _ = g.correct(words, [g.Correction(3.0, "well.", "well,"), g.Correction(1.0, "pasture", "pastor.")])
+    assert [w for _s, _e, w in done] == ["The", '"pastor.', "spoke", "well,"]
+
+
+def test_correct_joins_and_splits_words():
+    words = _spoken("our pair ish today")
+    done, spans = g.correct(words, [g.Correction(1.0, "pair ish", "parish"), g.Correction(3.0, "today", "to day")])
+    assert done == [(0.0, 0.5, "our"), (1.0, 2.5, "parish"), (3.0, 3.25, "to"), (3.25, 3.5, "day")]
+    assert spans == [(1.0, 2.0), (3.0, 3.0)]
+
+
+def test_correct_takes_the_closest_place_once():
+    words = _spoken("so so so")
+    done, _ = g.correct(words, [g.Correction(1.2, "so", "A"), g.Correction(1.2, "so", "B")])
+    assert [w for _s, _e, w in done] == ["so", "A", "B"]
+
+
+def test_correct_names_every_correction_that_fits_nowhere():
+    words = _spoken("one two three", start=20.0)
+    with pytest.raises(g.InputError) as e:
+        g.correct(words, [
+            g.Correction(21.0, "two", "2"), g.Correction(5.0, "three", "3"), g.Correction(21.0, "Two", "2"),
+        ])
+    assert '"three" is not at 5.00, the closest is at 22.00' in str(e.value)
+    assert '"Two" (at 21.00) is nowhere' in str(e.value)
+    assert '"two"' not in str(e.value)
+
+
+# ===== Fonts =====
+
+
+def test_font_drawn_reads_the_first_choice():
+    log = (
+        "[Parsed_subtitles_0 @ 0x1] Using font provider fontconfig\n"
+        "[Parsed_subtitles_0 @ 0x1] fontselect: (Arial, 700, 0) -> /f/DejaVuSans-Bold.ttf, 0, DejaVuSans-Bold\n"
+        "[Parsed_subtitles_0 @ 0x1] fontselect: (Arial, 700, 0) -> /f/Emoji.ttf, 0, Emoji\n"
+    )
+    assert g.font_drawn(log) == "DejaVuSans-Bold"
+    assert g.font_drawn("fontselect: failed to find any fallback for font: (Arial, 700, 0)\n") is None
+
+
+def test_same_font():
+    assert g.same_font("Arial", "Arial-BoldMT")
+    assert g.same_font("Helvetica Neue", "HelveticaNeue-Bold")
+    assert not g.same_font("Arial", "LiberationSans-Bold")
 
 
 # ===== Sentences and shorts =====

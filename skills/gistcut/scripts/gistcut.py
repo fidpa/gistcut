@@ -45,7 +45,7 @@ from fractions import Fraction
 from pathlib import Path
 from types import FrameType
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 logger = logging.getLogger("gistcut")
 
@@ -88,6 +88,10 @@ SHORT_FOOTER_MAX = 1660  # lowest centre of the footer line
 SHORT_IMAGE_FPS = 25  # frame rate of a short made over a still picture
 SHORT_BACKGROUND = "111111"  # colour around the picture
 SENTENCE_PAUSE = 2.0  # seconds without words that end a line of `--sentences`
+CORRECTION_WINDOW = 5.0  # seconds a misheard word may lie from the time given for it
+UNSURE = 0.5  # `short --dry-run` lists words whisper gave a lower probability
+
+SUBTITLES = (".vtt", ".srt", ".json")  # .json: a transcript of openai-whisper or faster-whisper
 
 CUE_PATTERN = re.compile(
     r"^(?:(\d+):)?(\d\d):(\d\d[.,]\d+)\s+-->\s+(?:(\d+):)?(\d\d):(\d\d[.,]\d+)"
@@ -123,6 +127,7 @@ ORDINAL_NOUNS = frozenset(
 # Quotes and brackets around a word: straight, curly (U+201C, U+201D, U+201E,
 # U+2019) and guillemets (U+00BB, U+00AB)
 QUOTES = "\"')](['" + "".join(map(chr, (0x201C, 0x201D, 0x201E, 0x2019, 0xBB, 0xAB)))
+PUNCTUATION = QUOTES + ".,;:?!" + chr(0x2026)  # around a word that a correction names without it
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 LANGUAGE_PATTERN = re.compile(r"[a-z]{2,3}|auto")  # used with fullmatch
 # MP4 names a language with three letters (ISO 639-2/T), subtitle files mostly
@@ -258,6 +263,104 @@ def is_rolling(text: str) -> bool:
 def clean(line: str) -> str:
     """Removes markup and entities from a subtitle line."""
     return html.unescape(TAG_PATTERN.sub("", line)).strip()
+
+
+@dataclass
+class Heard:
+    """A word of a whisper transcript, or a whole segment that has no word times."""
+
+    start: float
+    end: float
+    text: str
+    probability: float | None = None
+
+
+def whisper_segments(text: str) -> tuple[list[dict], str]:
+    """The segments and the language of a JSON transcript.
+
+    openai-whisper and faster-whisper (written out as JSON) share the form
+    `{"language": "de", "segments": [{"start", "end", "text", "words": [...]}]}`.
+    A bare list of segments is read as well.
+
+    Raises:
+        InputError: if the text is not such a transcript.
+    """
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as e:
+        raise InputError("not valid JSON") from e
+    segments = data.get("segments") if isinstance(data, dict) else data
+    if (
+        not isinstance(segments, list)
+        or not segments
+        or not all(isinstance(s, dict) and "start" in s and "text" in s for s in segments)
+    ):
+        raise InputError("no transcript segments, as openai-whisper and faster-whisper write them")
+    language = data.get("language") if isinstance(data, dict) else None
+    return segments, language if isinstance(language, str) else ""
+
+
+def _time(value: object, fallback: float) -> float:
+    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return fallback
+
+
+def heard_words(segments: list[dict]) -> list[Heard]:
+    """The words of a whisper transcript with their times and probabilities.
+
+    Whisper writes a space before every word. A word without one that is not
+    the first of its segment is the rest of the word before it and is joined to
+    it, with the lower probability of the two; in a transcript that has no such
+    spaces, every word stands alone. A segment without words comes back whole. A
+    word without times starts and ends where the one before it ends.
+    """
+    spaced = any(
+        str(w.get("word", "")).startswith(" ")
+        for s in segments
+        for w in s.get("words") or []
+        if isinstance(w, dict)
+    )
+    result: list[Heard] = []
+    for s in segments:
+        at = _time(s.get("start"), result[-1].end if result else 0.0)
+        words = [w for w in s.get("words") or [] if isinstance(w, dict)]
+        if not words:
+            text = " ".join(str(s.get("text") or "").split())
+            if text:
+                result.append(Heard(at, max(at, _time(s.get("end"), at)), text))
+            continue
+        first = True
+        for w in words:
+            raw = str(w.get("word") or "")
+            text = " ".join(raw.split())
+            if not text:
+                continue
+            start = _time(w.get("start"), at)
+            at = max(start, _time(w.get("end"), start))
+            p = w.get("probability")
+            p = float(p) if isinstance(p, (int, float)) and math.isfinite(p) else None
+            if spaced and not first and not raw[0].isspace():
+                last = result[-1]
+                last.end, last.text = max(last.end, at), last.text + text
+                last.probability = min((x for x in (last.probability, p) if x is not None), default=None)
+            else:
+                result.append(Heard(start, at, text, p))
+            first = False
+    return result
+
+
+def whisper_vtt(heard: list[Heard], language: str = "") -> str:
+    """WebVTT with one cue per word, as `transcribe` writes it, language header included."""
+    lines = ["WEBVTT"]
+    if language_code(language):
+        lines.append(f"Language: {language}")
+    for h in heard:
+        # written as an entity, neither `<` nor `{` can be read as markup
+        text = html.escape(h.text, quote=False).replace("{", "&#123;")
+        span = f"{_srt_time(h.start)} --> {_srt_time(h.end)}".replace(",", ".")
+        lines += ["", span, text]
+    return "\n".join(lines) + "\n"
 
 
 def read_words(text: str) -> list[tuple[float, str]]:
@@ -819,38 +922,153 @@ def stack(top: list[Cue], bottom: list[Cue]) -> list[Cue]:
     return result
 
 
-# ===== Clips from a file =====
+# ===== Clips and corrections from a file =====
+
+
+def list_lines(text: str, markdown: bool, block: str, option: str) -> list[str]:
+    """The lines of a list the user wrote, without empty lines and `#` comments.
+
+    In Markdown only the lines inside code blocks marked with `block` count, so
+    the list can live in the summary.
+
+    Raises:
+        InputError: if a Markdown file has no such block.
+    """
+    if markdown:
+        pattern = re.compile(rf"^```{re.escape(block)}[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+        blocks = pattern.findall(text.replace("\r\n", "\n"))
+        if not blocks:
+            raise InputError(f"{option}: the Markdown file has no ```{block} block")
+        text = "\n".join(blocks)
+    lines = (line.strip() for line in text.splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
 
 
 def clip_lines(text: str, markdown: bool = False, block: str = "gistcut") -> list[list[str]]:
     """Reads clips written one per line as `FROM TO TITLE`.
 
     Times and title are separated by spaces or tabs; the title is the rest of
-    the line. Brackets around a time, as in `[07:13]`, are dropped. Empty lines
-    and lines starting with `#` are skipped. In Markdown only the lines inside
-    code blocks marked with `block` count (```gistcut for a cut,
-    ```gistcut-short for a short), so the clips can live in the summary.
+    the line. Brackets around a time, as in `[07:13]`, are dropped. For
+    comments and Markdown see `list_lines` (```gistcut for a cut,
+    ```gistcut-short for a short).
 
     Raises:
         InputError: if a Markdown file has no such block or a line has fewer
             than three fields.
     """
-    if markdown:
-        pattern = re.compile(rf"^```{re.escape(block)}[ \t]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
-        blocks = pattern.findall(text)
-        if not blocks:
-            raise InputError(f"--clips: the Markdown file has no ```{block} block")
-        text = "\n".join(blocks)
     result = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
+    for line in list_lines(text, markdown, block, "--clips"):
         fields = line.split(maxsplit=2)
         if len(fields) < 3:
             raise InputError(f"--clips: expected FROM TO TITLE, found: {line}")
         result.append([fields[0].strip("[]"), fields[1].strip("[]"), fields[2]])
     return result
+
+
+@dataclass
+class Correction:
+    """What the subtitles of a short show instead of a misheard word."""
+
+    at: float  # time in the recording, in seconds
+    wrong: str
+    right: str
+
+
+def correction_lines(text: str, markdown: bool = False) -> list[Correction]:
+    """Reads corrections written one per line as `TIME WRONG -> RIGHT`.
+
+    Both sides may hold several words. For comments and Markdown see
+    `list_lines` (the block is ```gistcut-corrections).
+
+    Raises:
+        InputError: if a Markdown file has no such block, or a line has another form.
+    """
+    result = []
+    for line in list_lines(text, markdown, "gistcut-corrections", "--corrections"):
+        time, *rest = line.split(maxsplit=1)
+        sides = [" ".join(s.split()) for s in re.split(r"\s->(?:\s|$)", rest[0], maxsplit=1)] if rest else []
+        if len(sides) != 2 or not all(sides):
+            raise InputError(f"--corrections: expected TIME WRONG -> RIGHT, found: {line}")
+        result.append(Correction(parse_time(time.strip("[]")), *sides))
+    return result
+
+
+def _corrected(said: str, c: Correction) -> str | None:
+    """`said` with the correction applied, None if it is not the misheard text.
+
+    Punctuation around the misheard words stays, unless the correction names
+    it on either side.
+    """
+    if said == c.wrong:
+        return c.right
+    if said.strip(PUNCTUATION) != c.wrong:
+        return None
+    lead = said[: len(said) - len(said.lstrip(PUNCTUATION))]
+    trail = said[len(said.rstrip(PUNCTUATION)) :]
+    return (
+        ("" if c.right[0] in PUNCTUATION else lead)
+        + c.right
+        + ("" if c.right[-1] in PUNCTUATION else trail)
+    )
+
+
+def correct(
+    words: list[Cue], corrections: list[Correction]
+) -> tuple[list[Cue], list[tuple[float, float]]]:
+    """Replaces misheard words; their place in the recording stays.
+
+    A correction applies to the occurrence of its words closest to its time, at
+    most 5 s away. Upper and lower case count. If the number of words changes,
+    the new ones share the time of the old ones.
+
+    Args:
+        words: result of `timed_words`.
+        corrections: result of `correction_lines`.
+
+    Returns:
+        (words, start of the first and the last word of every corrected place).
+
+    Raises:
+        InputError: naming every correction that applies nowhere.
+    """
+    found: dict[int, tuple[int, str]] = {}  # index of the first word: number of words, new text
+    used: set[int] = set()
+    problems = []
+    for c in corrections:
+        n = len(c.wrong.split())
+        places = []
+        for i in range(len(words) - n + 1):
+            if used.isdisjoint(range(i, i + n)):
+                new = _corrected(" ".join(w for _s, _e, w in words[i : i + n]), c)
+                if new is not None:
+                    places.append((abs(words[i][0] - c.at), i, new))
+        away, i, new = min(places, default=(math.inf, 0, ""))
+        if away <= CORRECTION_WINDOW:
+            found[i] = (n, new)
+            used.update(range(i, i + n))
+        elif places:
+            problems.append(f'"{c.wrong}" is not at {c.at:.2f}, the closest is at {words[i][0]:.2f}')
+        else:
+            problems.append(f'"{c.wrong}" (at {c.at:.2f}) is nowhere in the subtitles')
+    if problems:
+        raise InputError("--corrections: " + "; ".join(problems))
+    result: list[Cue] = []
+    spans = []
+    i = 0
+    while i < len(words):
+        if i not in found:
+            result.append(words[i])
+            i += 1
+            continue
+        n, text = found[i]
+        old, new_words = words[i : i + n], text.split()
+        if len(new_words) == n:
+            result += [(s, e, w) for (s, e, _old), w in zip(old, new_words, strict=True)]
+        else:
+            result += timed_words([(old[0][0], old[-1][1], text)])
+        spans.append((old[0][0], old[-1][0]))
+        i += n
+    return result, spans
 
 
 # ===== Sentences with exact times =====
@@ -1115,6 +1333,7 @@ def ass_document(
     labels: Sequence[str] = (),
     accent: str = "CCCCCC",
     footer: str = "",
+    font: str = SHORT_FONT,
 ) -> str:
     """The ASS file that libass draws onto the short.
 
@@ -1125,15 +1344,15 @@ def ass_document(
     stands in the accent colour on `layout.footer_y` for the whole short.
     """
     styles = [
-        f"Style: Spoken,{SHORT_FONT},74,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        f"Style: Spoken,{font},74,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
         "1,0,0,0,100,100,0,0,1,6,0,5,70,70,0,1",
-        f"Style: Title,{SHORT_FONT},78,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
+        f"Style: Title,{font},78,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
         "1,0,0,0,100,100,0,0,1,3,0,5,60,60,0,1",
-        f"Style: Tagline,{SHORT_FONT},44,{_ass_colour(accent)},&H00FFFFFF,&H00000000,&H00000000,"
+        f"Style: Tagline,{font},44,{_ass_colour(accent)},&H00FFFFFF,&H00000000,&H00000000,"
         "1,0,0,0,100,100,2,0,1,2,0,5,60,60,0,1",
-        f"Style: Label,{SHORT_FONT},34,&H00FFFFFF,&H00FFFFFF,&H90000000,&H90000000,"
+        f"Style: Label,{font},34,&H00FFFFFF,&H00FFFFFF,&H90000000,&H90000000,"
         "1,0,0,0,100,100,0,0,3,8,0,7,0,0,0,1",
-        f"Style: Footer,{SHORT_FONT},42,{_ass_colour(accent)},&H00FFFFFF,&H00000000,&H00000000,"
+        f"Style: Footer,{font},42,{_ass_colour(accent)},&H00FFFFFF,&H00000000,&H00000000,"
         "0,0,0,0,100,100,0,0,1,2,0,5,60,60,0,1",
     ]
     whole = f"0:00:00.00,{_ass_time(length)}"
@@ -1489,8 +1708,8 @@ def existing_file(arg: str, suffixes: tuple[str, ...] = ()) -> Path:
     return p
 
 
-def read_subtitles(path: Path) -> str:
-    """Reads a subtitle file as UTF-8, or as Windows-1252 if that fails.
+def read_text(path: Path) -> str:
+    """Reads a file as UTF-8, or as Windows-1252 if that fails.
 
     Older SRT files are often Latin-1 or Windows-1252; reading them that way
     keeps umlauts intact instead of failing. A warning names the fallback.
@@ -1501,6 +1720,49 @@ def read_subtitles(path: Path) -> str:
     except UnicodeDecodeError:
         logger.warning("%s is not UTF-8, read as Windows-1252", path.name)
         return data.decode("cp1252", errors="replace")
+
+
+def read_transcript(path: Path) -> tuple[str, list[Heard]]:
+    """Reads a subtitle file or a whisper transcript in JSON.
+
+    Returns:
+        (WebVTT or SRT, the words of a JSON transcript). A transcript comes
+        back as WebVTT with one word per cue; the list is empty for subtitles.
+
+    Raises:
+        InputError: if a .json file is not a transcript.
+    """
+    text = read_text(path)
+    if path.suffix.lower() != ".json":
+        return text, []
+    try:
+        segments, language = whisper_segments(text)
+    except InputError as e:
+        raise InputError(f"{path.name}: {e}") from e
+    heard = heard_words(segments)
+    if heard and not any(s.get("words") for s in segments):
+        logger.warning(
+            "%s has no word times, using the times of its segments; "
+            "transcribe with word timestamps for exact cuts",
+            path.name,
+        )
+    return whisper_vtt(heard, language), heard
+
+
+def read_subtitles(path: Path) -> str:
+    """The subtitles of `read_transcript` alone."""
+    return read_transcript(path)[0]
+
+
+def is_transcript(path: Path) -> bool:
+    """True for a .vtt or .srt file, and for a .json file with whisper segments."""
+    if path.suffix.lower() != ".json":
+        return path.suffix.lower() in SUBTITLES
+    try:
+        whisper_segments(path.read_text(encoding="utf-8-sig", errors="replace"))
+    except (InputError, OSError):
+        return False
+    return True
 
 
 def check_clips(clips: list[list[str]]) -> list[tuple[float, float, str]]:
@@ -1934,7 +2196,7 @@ def run_transcript(args: argparse.Namespace) -> int:
     so a caller such as Claude Code needs no shell redirection. Notes go to
     stderr either way.
     """
-    subs = existing_file(args.subs, (".vtt", ".srt"))
+    subs = existing_file(args.subs, SUBTITLES)
     if args.block < 1:
         raise InputError("--block must be at least 1")
     if args.sentences:
@@ -2012,13 +2274,13 @@ def run_transcribe(args: argparse.Namespace) -> int:
 
 
 def subtitles_next_to(media: Path) -> list[Path]:
-    """Subtitle files in the folder of `media` whose name starts with its stem."""
+    """Subtitles and whisper transcripts in the folder of `media` whose name starts with its stem."""
     return sorted(
         p
         for p in media.parent.iterdir()
         if p.is_file()
-        and p.suffix.lower() in (".vtt", ".srt")
         and p.name.startswith(media.stem)
+        and is_transcript(p)
     )
 
 
@@ -2102,16 +2364,25 @@ def requested_clips(
         listing = existing_file(args.clips)
         inputs.append(listing)
         markdown = listing.suffix.lower() in (".md", ".markdown")
-        raw += clip_lines(listing.read_text(encoding="utf-8-sig"), markdown, block)
+        raw += clip_lines(read_text(listing), markdown, block)
     if not raw:
         raise InputError("No clips: use --clip or --clips")
     return check_clips(raw)
 
 
+def requested_corrections(args: argparse.Namespace, inputs: list[Path]) -> list[Correction]:
+    """The corrections from `--corrections`; the file joins `inputs`."""
+    if not args.corrections:
+        return []
+    listing = existing_file(args.corrections)
+    inputs.append(listing)
+    return correction_lines(read_text(listing), listing.suffix.lower() in (".md", ".markdown"))
+
+
 def run_cut(args: argparse.Namespace) -> int:
     """Cuts the clips into one MP4, or one per clip, and returns the exit code."""
     video = existing_file(args.video)
-    subs = existing_file(args.subs, (".vtt", ".srt"))
+    subs = existing_file(args.subs, SUBTITLES)
     inputs = [video, subs]
     wished = requested_clips(args, inputs)
     # with --split, --out only names the files, so it may exist
@@ -2307,6 +2578,49 @@ def has_filter(ffmpeg: str, name: str) -> bool:
     return re.search(rf"(?m)^\s*\S+\s+{re.escape(name)}\s", done.stdout) is not None
 
 
+def font_drawn(log: str) -> str | None:
+    """The font libass chose first, from its log; None if it names none.
+
+    libass writes `fontselect: (Arial, 700, 0) -> <file>, <index>, Arial-BoldMT`.
+    Later lines of that form are for single characters the font lacks.
+    """
+    m = re.search(r"(?m)fontselect: \(.*, -?\d+, -?\d+\) -> (.*), -?\d+, (.*)$", log)
+    return (m[2].strip() or Path(m[1]).stem) if m else None
+
+
+def same_font(name: str, drawn: str) -> bool:
+    """True if a PostScript name such as `Arial-BoldMT` belongs to the family `name`."""
+    asked, got = ("".join(c for c in s.casefold() if c.isalnum()) for s in (name, drawn))
+    return got.startswith(asked)
+
+
+def check_font(ffmpeg: str, font: str, folder: Path) -> None:
+    """Warns if libass draws another font than `font`, because that one is not installed.
+
+    Neither libass nor fontconfig treats a missing font as an error; they take
+    the closest one they find. The only trace is a line in the log, so one
+    small picture is drawn to read it.
+    """
+    layout = Layout([], SHORT_H // 2, SHORT_H // 2)
+    (folder / "font.ass").write_text(
+        ass_document([(0.0, 1.0, "Aa")], layout, 1.0, font=font), encoding="utf-8"
+    )
+    done = execute(
+        [
+            ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
+            "-f", "lavfi", "-i", "color=s=108x192:r=25:d=0.04",
+            "-vf", "subtitles=filename=font.ass", "-frames:v", "1", "-f", "null", "-",
+        ],
+        TIMEOUT_PROBE,
+        cwd=folder,
+    )
+    drawn = font_drawn(done.stderr)
+    if drawn is None:
+        logger.warning('Cannot tell which font is drawn for "%s", check the text with --preview', font)
+    elif not same_font(font, drawn):
+        logger.warning('Font "%s" not found, the text is drawn in %s; choose one with --font', font, drawn)
+
+
 def check_text(option: str, value: str) -> str:
     """Checks a title, tagline or label.
 
@@ -2360,10 +2674,11 @@ def run_short(args: argparse.Namespace) -> int:
     of the layout is written, to the cache folder, and its path printed.
     """
     video = existing_file(args.video)
-    subs = existing_file(args.subs, (".vtt", ".srt"))
+    subs = existing_file(args.subs, SUBTITLES)
     image = existing_file(args.image, (".png", ".jpg", ".jpeg", ".webp")) if args.image else None
     inputs = [video, subs] + ([image] if image else [])
     wished = requested_clips(args, inputs, "gistcut-short")
+    corrections = requested_corrections(args, inputs)
     out = output_path(args.out, ".mp4", args.force or args.preview, tuple(inputs))
     if args.audio_track < 0:
         raise InputError("--audio-track must be 0 or more")
@@ -2378,17 +2693,25 @@ def run_short(args: argparse.Namespace) -> int:
     if not ACCENT_PATTERN.fullmatch(args.background):
         raise InputError("--background must be a colour as six hex digits, such as 27272A")
     footer = check_text("--footer", args.footer or "")
+    font = check_text("--font", args.font)
+    if not font or "," in font:
+        raise InputError("--font must be the name of one font family, such as Arial")
     clips = [Clip(b, f, t) for b, f, t in wished]
     for c in clips:
         if c.end - c.start < SHORT_MIN:
             raise InputError(f"The clip from {clock(c.start)} is shorter than 0.5 s")
-    text = read_subtitles(subs)
+    text, heard = read_transcript(subs)
     words = timed_words(spoken_items(text))
     if not words:
         raise InputError(f"{subs.name} contains no words")
+    words, spans = correct(words, corrections)
+    if corrections:
+        shown = sum(any(c.start <= last and first < c.end for c in clips) for first, last in spans)
+        logger.info("%d of %d corrections are in the clips", shown, len(spans))
     if args.dry_run:
         d = [c.end - c.start for c in clips]
         report_short(clips, d)
+        report_unsure(clips, d, heard, spans)
         print(f"Total {sum(d):.1f} s, {len(d)} clips (dry run)")
         return 0
 
@@ -2417,10 +2740,13 @@ def run_short(args: argparse.Namespace) -> int:
     background = args.background.upper()
 
     def document(cues: list[Cue], seconds: float) -> str:
-        return ass_document(cues, layout, seconds, title, tagline, labels, args.accent.upper(), footer)
+        return ass_document(
+            cues, layout, seconds, title, tagline, labels, args.accent.upper(), footer, font
+        )
 
     with work_folder() as tmp:
         folder = Path(tmp)
+        check_font(ffmpeg, font, folder)
         if args.preview:
             sample = [(0.0, 1.0, spoken[0][2] if spoken else "Spoken text")]
             (folder / "short.ass").write_text(document(sample, 1.0), encoding="utf-8")
@@ -2484,6 +2810,33 @@ def report_short(clips: list[Clip], d: list[float]) -> None:
         offset += di
 
 
+def report_unsure(
+    clips: list[Clip], d: list[float], heard: list[Heard], corrected: list[tuple[float, float]]
+) -> None:
+    """Prints the words in the clips that whisper gave a probability below 0.5.
+
+    Words that a correction covers are left out. Prints nothing if the
+    transcript has no probabilities.
+    """
+    if all(h.probability is None for h in heard):
+        return
+    count = 0
+    offset = 0.0
+    for c, di in zip(clips, d, strict=True):
+        for h in heard:
+            if h.probability is None or h.probability >= UNSURE or not c.start <= h.start < c.end:
+                continue
+            if any(first - 0.001 <= h.start <= last + 0.001 for first, last in corrected):
+                continue
+            count += 1
+            print(
+                f"unsure in short at {offset + h.start - c.start:.1f} s | original {h.start:.2f} | "
+                f"{h.text} | probability {h.probability:.2f}"
+            )
+        offset += di
+    print(f"{count} unsure words (probability below {UNSURE})")
+
+
 # ===== Command line =====
 
 
@@ -2501,7 +2854,7 @@ def parser() -> argparse.ArgumentParser:
     i.set_defaults(func=run_inspect)
 
     t = sub.add_parser("transcript", help="one line per block of seconds, for reading")
-    t.add_argument("subs", help="subtitles, .vtt or .srt")
+    t.add_argument("subs", help="subtitles, .vtt, .srt or whisper .json")
     t.add_argument("--block", type=int, default=60, metavar="SECONDS", help="seconds per line (default 60)")
     t.add_argument(
         "--save", action="store_true", help="write to the cache folder and print the path"
@@ -2524,7 +2877,9 @@ def parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("cut", help="cut clips into one MP4 with crossfades and chapters")
     c.add_argument("video", help="video file")
-    c.add_argument("--subs", required=True, metavar="FILE", help="subtitles of the video, .vtt or .srt")
+    c.add_argument(
+        "--subs", required=True, metavar="FILE", help="subtitles of the video, .vtt, .srt or whisper .json"
+    )
     c.add_argument(
         "--clip",
         nargs=3,
@@ -2578,7 +2933,9 @@ def parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("short", help="clips at their exact times as a portrait MP4 with burned-in subtitles")
     s.add_argument("video", metavar="media", help="video file, or an audio file with --image")
-    s.add_argument("--subs", required=True, metavar="FILE", help="subtitles of the recording, .vtt or .srt")
+    s.add_argument(
+        "--subs", required=True, metavar="FILE", help="subtitles of the recording, .vtt, .srt or whisper .json"
+    )
     s.add_argument(
         "--clip",
         nargs=3,
@@ -2591,6 +2948,12 @@ def parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="clips from a file, one per line as FROM TO TITLE; in a .md file "
         "only the lines in gistcut-short code blocks",
+    )
+    s.add_argument(
+        "--corrections",
+        metavar="FILE",
+        help="misheard words to replace in the subtitles, one per line as TIME WRONG -> RIGHT; "
+        "in a .md file only the lines in gistcut-corrections code blocks",
     )
     s.add_argument("--out", required=True, metavar="FILE", help="output .mp4")
     s.add_argument(
@@ -2635,13 +2998,24 @@ def parser() -> argparse.ArgumentParser:
         metavar="RRGGBB",
         help=f"colour around the picture (default {SHORT_BACKGROUND})",
     )
+    s.add_argument(
+        "--font",
+        default=SHORT_FONT,
+        metavar="NAME",
+        help=f"font family of all text (default {SHORT_FONT}); warns if it is not installed",
+    )
     s.add_argument("--audio-track", type=int, default=0, metavar="N", help="audio stream, from 0 (default 0)")
     s.add_argument(
         "--preview",
         action="store_true",
         help="write one picture of the layout to the cache folder instead, and print its path",
     )
-    s.add_argument("--dry-run", action="store_true", help="list the clips only")
+    s.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list the clips only, and the words in them that whisper was unsure about "
+        "if --subs is a .json with probabilities",
+    )
     s.add_argument("--force", action="store_true", help="replace an existing output file")
     s.set_defaults(func=run_short)
     return p

@@ -76,9 +76,10 @@ Requirements:
 If another plugin already uses the name, the skill is `/gistcut:gistcut`.
 
 1. The script lists the audio tracks of the recording and the subtitle files
-   next to it (`talk.vtt`, `talk.en.srt`). If there are several of either,
-   Claude asks which one to use. Without subtitles it asks for the spoken
-   language and transcribes with whisper.cpp.
+   next to it (`talk.vtt`, `talk.en.srt`, or a transcript in JSON from
+   openai-whisper or faster-whisper, `talk.json`). If there are several of
+   either, Claude asks which one to use. Without subtitles it asks for the
+   spoken language and transcribes with whisper.cpp.
 2. The script condenses the subtitles to one line per minute, and Claude reads
    all of it, not just the beginning and the end.
 3. The summary goes to `talk.gist.md` next to the video, with a timestamp for
@@ -165,7 +166,7 @@ usage: gistcut.py transcript [-h] [--block SECONDS] [--save] [--sentences]
                              subs
 
 positional arguments:
-  subs             subtitles, .vtt or .srt
+  subs             subtitles, .vtt, .srt or whisper .json
 
 options:
   -h, --help       show this help message and exit
@@ -204,7 +205,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --subs FILE           subtitles of the video, .vtt or .srt
+  --subs FILE           subtitles of the video, .vtt, .srt or whisper .json
   --clip FROM TO TITLE  times as seconds or h:mm:ss, and a title; repeatable
   --clips FILE          clips from a file, one per line as FROM TO TITLE; in a
                         .md file only the lines in gistcut code blocks
@@ -244,6 +245,14 @@ the summary:
 
 Edit the block and run `cut` again to change a cut.
 
+`transcript`, `cut` and `short` read a whisper transcript in JSON wherever
+they take subtitles: `segments` with `words`, each with `word`, `start` and
+`end`, as openai-whisper writes it with `--word_timestamps True`; the segments
+of faster-whisper, saved as JSON, have the same fields. It counts as subtitles
+with one word per cue. Without word times the segments are used as cues, and
+the script warns. `inspect` lists a `.json` file only if it holds such a
+transcript.
+
 ```
 usage: gistcut.py frame [-h] --at TIME video
 
@@ -257,11 +266,11 @@ options:
 
 ```
 usage: gistcut.py short [-h] --subs FILE [--clip FROM TO TITLE] [--clips FILE]
-                        --out FILE [--region X Y W H] [--image FILE] [--top Y]
-                        [--label TEXT] [--title TEXT] [--tagline TEXT]
-                        [--accent RRGGBB] [--footer TEXT]
-                        [--background RRGGBB] [--audio-track N] [--preview]
-                        [--dry-run] [--force]
+                        [--corrections FILE] --out FILE [--region X Y W H]
+                        [--image FILE] [--top Y] [--label TEXT] [--title TEXT]
+                        [--tagline TEXT] [--accent RRGGBB] [--footer TEXT]
+                        [--background RRGGBB] [--font NAME] [--audio-track N]
+                        [--preview] [--dry-run] [--force]
                         media
 
 positional arguments:
@@ -269,11 +278,15 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --subs FILE           subtitles of the recording, .vtt or .srt
+  --subs FILE           subtitles of the recording, .vtt, .srt or whisper
+                        .json
   --clip FROM TO TITLE  times as seconds or h:mm:ss, and a title; repeatable;
                         the short keeps this order
   --clips FILE          clips from a file, one per line as FROM TO TITLE; in a
                         .md file only the lines in gistcut-short code blocks
+  --corrections FILE    misheard words to replace in the subtitles, one per
+                        line as TIME WRONG -> RIGHT; in a .md file only the
+                        lines in gistcut-corrections code blocks
   --out FILE            output .mp4
   --region X Y W H      part of the picture in pixels; repeatable, stacked top
                         to bottom (default: the whole picture)
@@ -288,10 +301,14 @@ options:
   --footer TEXT         line below the subtitles for the whole short, such as
                         where the full recording is
   --background RRGGBB   colour around the picture (default 111111)
+  --font NAME           font family of all text (default Arial); warns if it
+                        is not installed
   --audio-track N       audio stream, from 0 (default 0)
   --preview             write one picture of the layout to the cache folder
                         instead, and print its path
-  --dry-run             list the clips only
+  --dry-run             list the clips only, and the words in them that
+                        whisper was unsure about if --subs is a .json with
+                        probabilities
   --force               replace an existing output file
 ```
 
@@ -301,6 +318,32 @@ where each part after a comma begins:
 
 ```
 [01:16] 76.46-104.60 I think, @77.44 that most of us agree, @80.76 the aim is not ...
+```
+
+A misheard word would be burned into the picture. `--corrections` replaces it
+there and leaves the transcript as it is. The file has one correction per line,
+the time in the recording, what the transcript says, an arrow and what should
+be shown; in a Markdown file the lines go into a block marked
+`gistcut-corrections`:
+
+````
+```gistcut-corrections
+76.5 pair ish -> parish
+[21:07] Jon -> John
+```
+````
+
+The time may be up to 5 seconds off; the closest place counts. Upper and lower
+case have to match, punctuation around the words may be left out and then
+stays. A correction that fits nowhere ends the run with exit code 2 and names
+the closest place where the words are said, so none is dropped unnoticed.
+
+With a transcript in JSON that carries probabilities, `short --dry-run` lists
+the words in the chosen clips that whisper gave less than 0.5, except those
+already corrected. The original time can be copied into a correction:
+
+```
+unsure in short at 12.3 s | original 88.75 | pair | probability 0.31
 ```
 
 `frame` saves one picture of the video to the cache folder and prints where its
@@ -415,6 +458,11 @@ gistcut.py short sermon.mp3 --subs sermon.vtt --clips sermon.gist.md --out sermo
   first piece starts with a capital letter. Title, tagline and labels are
   drawn by libass as well; text that would be markup there, such as `{`, is
   shown as written.
+- **Fonts.** All text is drawn in `--font`, Arial by default. Where a font is
+  missing, libass takes another one without an error. The script therefore
+  draws one small picture first, reads from the log of libass which font it
+  took, and warns if that is not the one you named. A font much wider than
+  Arial can break a piece of the subtitles into two lines.
 - **A footer.** `--footer` puts one line in the accent colour below the
   subtitles for the whole short, 200 pixels lower, or below the picture when
   the subtitles sit on a seam, at most at y 1660.
@@ -437,8 +485,8 @@ gistcut.py short sermon.mp3 --subs sermon.vtt --clips sermon.gist.md --out sermo
   In a cut nothing is drawn into the picture; captions and subtitles are
   separate tracks. A short is the one place where text goes into the
   picture, in a fixed layout: regions stacked, title, labels, subtitles and a
-  footer. There are no fonts or templates to choose, no music, no waveform,
-  no zoom or tracking of a face.
+  footer. You choose the font and two colours; there are no templates, no
+  music, no waveform, no zoom or tracking of a face.
 
 Known limits:
 
@@ -471,12 +519,16 @@ Known limits:
   replaces the caption track, which is why it repeats the captions. The
   caption track has no language tag, because your titles may be in another
   language than the recording; menus list it as an unknown language.
-- Shorts use the font Arial. Where it is missing, as on most Linux systems,
-  libass takes the closest font it finds. A short has not been uploaded to a
+- Arial, the default font of a short, is missing on most Linux systems. On
+  Debian 12 the text was drawn in DejaVu Sans, or in Liberation Sans with the
+  package `fonts-liberation`; the script warns, and `--font "Liberation Sans"`
+  names the font you have. A short has not been uploaded to a
   platform in testing; the subtitles stay out of the bottom third,
   where the platforms put their own buttons and text.
 - The subtitles of a short are only as good as the transcript: a misheard
-  word is burned into the picture. Read the sentence list before you pick.
+  word is burned into the picture unless you correct it. A high probability
+  is no proof that whisper heard a word right, so read the sentence list
+  before you pick.
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
